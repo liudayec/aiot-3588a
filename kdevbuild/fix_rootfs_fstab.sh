@@ -165,10 +165,26 @@ if [ -d "$MNT" ] && { [ -f "$MNT/usr/sbin/sshd" ] || [ -f "$MNT/usr/bin/ssh-keyg
             echo "[fix_rootfs]   警告: host key 生成失败（无 ssh-keygen 无 openssl）"
         fi
         # 确保 sshd 在开机时启动（Debian Cloud 镜像可能没 enable）
+        #
+        # 注意：用相对软链（../ssh.service），因为 rootfs 可能挂在任意路径，
+        # 绝对路径 /lib/systemd/system/ssh.service 在未启动的 rootfs 上也能解析，
+        # 但相对软链更保险，且不依赖挂载点。
         if [ -f "$MNT/lib/systemd/system/ssh.service" ] || [ -f "$MNT/usr/lib/systemd/system/ssh.service" ]; then
-            mkdir -p "$MNT/etc/systemd/system/multi-user.target.wants" 2>/dev/null || true
-            ln -sf /lib/systemd/system/ssh.service \
-                "$MNT/etc/systemd/system/multi-user.target.wants/ssh.service" 2>/dev/null || true
+            WANTS="$MNT/etc/systemd/system/multi-user.target.wants"
+            mkdir -p "$WANTS" 2>/dev/null || true
+            # 已经是软链就跳过
+            if [ ! -e "$WANTS/ssh.service" ] && [ ! -L "$WANTS/ssh.service" ]; then
+                ln -sf ../ssh.service "$WANTS/ssh.service" 2>/dev/null || true
+                if [ -L "$WANTS/ssh.service" ] || [ -f "$WANTS/ssh.service" ]; then
+                    echo "[fix_rootfs]   已 enable ssh.service"
+                else
+                    echo "[fix_rootfs]   警告: enable ssh.service 失败"
+                fi
+            fi
+        fi
+        # 兼容 sysvinit 的 Ubuntu/Debian（万一没有 systemd 单元）
+        if [ -d "$MNT/etc/rc2.d" ] && [ -f "$MNT/etc/init.d/ssh" ]; then
+            ln -sf ../init.d/ssh "$MNT/etc/rc2.d/S01ssh" 2>/dev/null || true
         fi
     fi
 fi
