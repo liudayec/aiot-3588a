@@ -1515,7 +1515,10 @@ start_service() {
         else
             logger -t trim-nca9555 "警告: ${i} 秒后 ttyUSB2 仍未出现"
         fi
-        exit 0
+        # 关键：exec sleep infinity 而不是 exit 0，
+        # procd 看到进程退出就会重启，导致 GPIO 反复重设。
+        # 用 sleep infinity 占住进程，procd 就不会重启。
+        exec sleep infinity
     '
     # 关键：respawn 0 0 0 = 只跑一次，不重启
     procd_set_param respawn 0 0 0
@@ -1544,7 +1547,10 @@ start_service() {
             logger -t trim-4g-power "警告: 等了 ${i} 秒 ttyUSB2 仍未出现"
         fi
         sleep 3
-        exit 0
+        # 关键：exec sleep infinity 而不是 exit 0，
+        # procd 看到进程退出就会重启，导致 GPIO 反复重设。
+        # 用 sleep infinity 占住进程，procd 就不会重启。
+        exec sleep infinity
     '
     procd_set_param respawn 0 0 0   # oneshot，只跑一次
     procd_close_instance
@@ -1582,7 +1588,10 @@ start_service() {
             sleep 3
             i=$((i+1))
         done
-        exit 0
+        # 关键：exec sleep infinity 而不是 exit 0，
+        # procd 看到进程退出就会重启，导致 GPIO 反复重设。
+        # 用 sleep infinity 占住进程，procd 就不会重启。
+        exec sleep infinity
     '
     procd_set_param respawn 0 0 0   # oneshot，只跑一次
     procd_close_instance
