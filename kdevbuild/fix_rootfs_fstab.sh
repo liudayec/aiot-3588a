@@ -536,12 +536,26 @@ set_metric() {
             echo "[wan-failover] ${ifc}(${realname}) metric ${cur:-无} -> ${m} (仅改配置)"
         fi
     else
+        # 无 NetworkManager：直接操作路由表
+        #
+        # 2026-11-28 修正（Kali 实测）：
+        #   dhclient / ifupdown 会一次留下多条 default 路由（无 metric 的那条
+        #   优先级最高，永远抢在别人的 metric 50 前面）。
+        #   只 ip route replace 一条根本治不了，必须先删光该接口所有 default。
         gw=$(ip route show default dev "$ifc" 2>/dev/null | awk '{print $3}' | head -1)
         [ -z "$gw" ] && return 0
+
+        # 数一下当前有几条 default（任何 metric）
+        n=$(ip route show default dev "$ifc" 2>/dev/null | wc -l)
         have=$(ip route show default dev "$ifc" 2>/dev/null | sed -n 's/.*metric \([0-9]*\).*/\1/p' | head -1)
-        [ "$have" = "$m" ] && return 0
-        ip route replace default via "$gw" dev "$ifc" metric "$m" 2>/dev/null || return 0
-        echo "[wan-failover] ${ifc} 路由 metric ${have:-无} -> ${m}"
+        # 只有一条、且 metric 已经对，才跳过
+        if [ "$n" = "1" ] && [ "$have" = "$m" ]; then return 0; fi
+
+        # 删掉该接口全部 default 路由
+        while ip route del default dev "$ifc" 2>/dev/null; do :; done
+
+        ip route add default via "$gw" dev "$ifc" metric "$m" 2>/dev/null || return 0
+        echo "[wan-failover] ${ifc} 路由 ${n} 条 -> 1 条 (metric ${m})"
     fi
 }
 
