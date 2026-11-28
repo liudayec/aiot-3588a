@@ -101,7 +101,18 @@ if [ -d "$MNT" ]; then
     #   Ubuntu 有 /usr/sbin/init（软链到 ../lib/systemd/systemd），所以正常。
     #
     # 修复：systemd 二进制存在但 init 软链缺失时，补一个。
-    if [ ! -e "$MNT/usr/sbin/init" ] && [ ! -e "$MNT/sbin/init" ]; then
+    # 安全前置：只对 usr-merge 布局（/sbin 是软链指向 usr/sbin）的系统补 init。
+    # 真目录布局（/sbin 是真目录）说明它自己管理 init，我们不能插手。
+    # 这样 Rocky / CentOS / OpenCloudOS 这几个查不到结构的系统不会被误改。
+    _is_usrmerge=0
+    if [ -L "$MNT/sbin" ]; then
+        _tgt=$(readlink "$MNT/sbin" 2>/dev/null || echo "")
+        case "$_tgt" in
+            usr/sbin|/usr/sbin|../usr/sbin) _is_usrmerge=1 ;;
+        esac
+    fi
+
+    if [ "$_is_usrmerge" = "1" ] && [ ! -e "$MNT/usr/sbin/init" ] && [ ! -e "$MNT/sbin/init" ]; then
         if [ -e "$MNT/usr/lib/systemd/systemd" ]; then
             echo "[fix_rootfs] /usr/sbin/init 缺失但 systemd 存在，补软链"
             mkdir -p "$MNT/usr/sbin" 2>/dev/null || true
