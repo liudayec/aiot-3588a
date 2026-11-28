@@ -113,19 +113,62 @@ if [ -d "$MNT" ] && { [ -f "$MNT/usr/sbin/sshd" ] || [ -f "$MNT/usr/bin/ssh-keyg
     if [ ! -f "$MNT/etc/ssh/ssh_host_ed25519_key" ] && [ ! -f "$MNT/etc/ssh/ssh_host_rsa_key" ]; then
         echo "[fix_rootfs] SSH host key 缺失，生成中"
         mkdir -p "$MNT/etc/ssh"
+        # 2026-11-28 构建日志发现：GitHub Actions 的 ubuntu:22.04 容器
+        # 没有 ssh-keygen（openssh-client 未预装），导致 host key 生成失败：
+        #   [fix_rootfs] SSH host key 缺失，生成中
+        #   [fix_rootfs]   警告: 宿主机没有 ssh-keygen，跳过
+        #
+        # 修复：依次尝试 ① 直接 ssh-keygen ② apt 现装 ③ openssl 兜底
+        HAVE_KG=0
         if command -v ssh-keygen >/dev/null 2>&1; then
+            HAVE_KG=1
+        else
+            # 尝试临时装 openssh-client（容器里 apt 通常可用）
+            if command -v apt-get >/dev/null 2>&1; then
+                (apt-get install -y -qq openssh-client >/dev/null 2>&1 || true)
+                command -v ssh-keygen >/dev/null 2>&1 && HAVE_KG=1
+            fi
+            # 再试 apk（alpine 系）和 dnf（fedora 系）
+            if [ "$HAVE_KG" = "0" ] && command -v apk >/dev/null 2>&1; then
+                (apk add --no-cache openssh-keygen >/dev/null 2>&1 || true)
+                command -v ssh-keygen >/dev/null 2>&1 && HAVE_KG=1
+            fi
+            if [ "$HAVE_KG" = "0" ] && command -v dnf >/dev/null 2>&1; then
+                (dnf install -y -q openssh >/dev/null 2>&1 || true)
+                command -v ssh-keygen >/dev/null 2>&1 && HAVE_KG=1
+            fi
+        fi
+
+        if [ "$HAVE_KG" = "1" ]; then
             ssh-keygen -q -t rsa     -b 3072 -N '' -f "$MNT/etc/ssh/ssh_host_rsa_key"     2>/dev/null || true
             ssh-keygen -q -t ecdsa          -N '' -f "$MNT/etc/ssh/ssh_host_ecdsa_key"   2>/dev/null || true
             ssh-keygen -q -t ed25519        -N '' -f "$MNT/etc/ssh/ssh_host_ed25519_key" 2>/dev/null || true
             chmod 600 "$MNT/etc/ssh/ssh_host_"*_key 2>/dev/null || true
             chmod 644 "$MNT/etc/ssh/ssh_host_"*_key.pub 2>/dev/null || true
-            if [ -f "$MNT/etc/ssh/ssh_host_ed25519_key" ]; then
-                echo "[fix_rootfs]   SSH host key 已生成"
-            else
-                echo "[fix_rootfs]   警告: host key 生成失败"
+        fi
+
+        # 如果 ssh-keygen 全都不行，用 openssl 生成 RSA key（ssh-keygen 能读的格式）
+        if [ ! -f "$MNT/etc/ssh/ssh_host_rsa_key" ] && command -v openssl >/dev/null 2>&1; then
+            echo "[fix_rootfs]   用 openssl 生成 RSA host key"
+            openssl genrsa -out "$MNT/etc/ssh/ssh_host_rsa_key" 3072 2>/dev/null || true
+            if [ -f "$MNT/etc/ssh/ssh_host_rsa_key" ]; then
+                openssl rsa -in "$MNT/etc/ssh/ssh_host_rsa_key" -pubout \
+                    -out "$MNT/etc/ssh/ssh_host_rsa_key.pub" 2>/dev/null || true
+                chmod 600 "$MNT/etc/ssh/ssh_host_rsa_key"
+                chmod 644 "$MNT/etc/ssh/ssh_host_rsa_key.pub"
             fi
+        fi
+
+        if [ -f "$MNT/etc/ssh/ssh_host_ed25519_key" ] || [ -f "$MNT/etc/ssh/ssh_host_rsa_key" ]; then
+            echo "[fix_rootfs]   SSH host key 已生成"
         else
-            echo "[fix_rootfs]   警告: 宿主机没有 ssh-keygen，跳过"
+            echo "[fix_rootfs]   警告: host key 生成失败（无 ssh-keygen 无 openssl）"
+        fi
+        # 确保 sshd 在开机时启动（Debian Cloud 镜像可能没 enable）
+        if [ -f "$MNT/lib/systemd/system/ssh.service" ] || [ -f "$MNT/usr/lib/systemd/system/ssh.service" ]; then
+            mkdir -p "$MNT/etc/systemd/system/multi-user.target.wants" 2>/dev/null || true
+            ln -sf /lib/systemd/system/ssh.service \
+                "$MNT/etc/systemd/system/multi-user.target.wants/ssh.service" 2>/dev/null || true
         fi
     fi
 fi
