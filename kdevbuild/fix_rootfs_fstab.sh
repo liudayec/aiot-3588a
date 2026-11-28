@@ -95,6 +95,42 @@ if [ -d "$MNT" ]; then
     fi
 fi
 
+# ==========================================================================
+# ㉔ SSH host key 预生成（Debian 13 Cloud 实测）
+#
+# 现象：
+#   Debian Cloud 镜像的 /etc/ssh/ssh_host_*_key 不存在，
+#   正常情况下由 cloud-init 首次启动时生成，但精简镜像里 cloud-init 没跑。
+#   sshd 启动报：
+#     sshd: no hostkeys available -- exiting.
+#   → ssh.service failed → 22 端口不通
+#
+# 修复：
+#   如果 host key 缺失，构建时用 ssh-keygen -A 到 $MNT。
+#   已有 host key 的系统完全不动。
+# ==========================================================================
+if [ -d "$MNT" ] && { [ -f "$MNT/usr/sbin/sshd" ] || [ -f "$MNT/usr/bin/ssh-keygen" ]; }; then
+    if [ ! -f "$MNT/etc/ssh/ssh_host_ed25519_key" ] && [ ! -f "$MNT/etc/ssh/ssh_host_rsa_key" ]; then
+        echo "[fix_rootfs] SSH host key 缺失，生成中"
+        mkdir -p "$MNT/etc/ssh"
+        if command -v ssh-keygen >/dev/null 2>&1; then
+            ssh-keygen -q -t rsa     -b 3072 -N '' -f "$MNT/etc/ssh/ssh_host_rsa_key"     2>/dev/null || true
+            ssh-keygen -q -t ecdsa          -N '' -f "$MNT/etc/ssh/ssh_host_ecdsa_key"   2>/dev/null || true
+            ssh-keygen -q -t ed25519        -N '' -f "$MNT/etc/ssh/ssh_host_ed25519_key" 2>/dev/null || true
+            chmod 600 "$MNT/etc/ssh/ssh_host_"*_key 2>/dev/null || true
+            chmod 644 "$MNT/etc/ssh/ssh_host_"*_key.pub 2>/dev/null || true
+            if [ -f "$MNT/etc/ssh/ssh_host_ed25519_key" ]; then
+                echo "[fix_rootfs]   SSH host key 已生成"
+            else
+                echo "[fix_rootfs]   警告: host key 生成失败"
+            fi
+        else
+            echo "[fix_rootfs]   警告: 宿主机没有 ssh-keygen，跳过"
+        fi
+    fi
+fi
+
+
 
 F="$MNT/etc/fstab"
 
