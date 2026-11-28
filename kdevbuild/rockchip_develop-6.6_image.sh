@@ -192,21 +192,55 @@ if [ "${set_vendor}" = "fedora" ]; then
         LOOPDEV=$(losetup -f --show "${WORKDIR}/rockdev/rootfs.img")
         echo "[rootfs] loop: ${LOOPDEV}"
 
-        # ② 激活 LVM
+        # ② 只激活镜像自己的 VG（systemVG），绝不碰宿主机的 github VG
+        #
+        # 2026-11-29 首次实现踩坑：用 `lvs --noheadings -o lv_path | head -1`
+        # 抓到的是 workflow 自己用 LVM 搭的 /dev/github/runner（/builder 工作盘），
+        # 结果把工作盘当成 Fedora rootfs 打包了。
+        # 必须按镜像里 LVM 元数据写的 VG 名精确激活。
         vgscan --mknodes >/dev/null 2>&1 || true
-        vgchange -ay >/dev/null 2>&1 || true
-        lvs
 
-        # ③ 找 LV 路径
-        LV_PATH=$(lvs --noheadings -o lv_path 2>/dev/null | head -1 | tr -d ' ')
-        if [ -z "${LV_PATH}" ]; then
-            LV_PATH="/dev/systemVG/LVRoot"
+        # 从镜像元数据里读出 VG 名（默认 systemVG）
+        VG_NAME=$(dd if="${WORKDIR}/rockdev/rootfs.img" bs=1 skip=1024 count=65536 2>/dev/null \
+                  | tr -d '\0' | grep -oE '^[A-Za-z0-9_]+ \{' | head -1 | tr -d ' {')
+        if [ -z "${VG_NAME}" ]; then
+            VG_NAME="systemVG"
+        fi
+        echo "[rootfs] 镜像 VG: ${VG_NAME}"
+
+        vgchange -ay "${VG_NAME}" >/dev/null 2>&1 || {
+            echo "[rootfs] vgchange -ay ${VG_NAME} 失败"
+            exit 1
+        }
+        echo "[rootfs] ${VG_NAME} 的 LV 列表:"
+        lvs --noheadings -o lv_path 2>/dev/null | grep -F "/${VG_NAME}/" || true
+
+        # ③ 找 LV 路径：只在这个 VG 内找，优先 LVRoot
+        LV_PATH="/dev/${VG_NAME}/LVRoot"
+        if [ ! -b "${LV_PATH}" ]; then
+            LV_PATH=$(lvs --noheadings -o lv_path 2>/dev/null | grep -F "/${VG_NAME}/" | head -1 | tr -d ' ')
+        fi
+        if [ -z "${LV_PATH}" ] || [ ! -b "${LV_PATH}" ]; then
+            echo "[rootfs] 错误：${VG_NAME} 下找不到可用 LV"
+            lvs
+            exit 1
         fi
         echo "[rootfs] LV: ${LV_PATH}"
 
-        # ④ 挂 XFS LV 到 /mnt/src
+        # ④ 挂 XFS LV 到 /mnt/src，并校验确实是 Fedora 根
         mkdir -p /mnt/src
         mount "${LV_PATH}" /mnt/src
+
+        if [ ! -d /mnt/src/etc ] || [ ! -e /mnt/src/usr/bin/bash ]; then
+            echo "[rootfs] 错误：${LV_PATH} 挂载后看不到 /etc 或 /usr/bin/bash，不是 Fedora 根"
+            ls -la /mnt/src
+            umount /mnt/src
+            vgchange -an "${VG_NAME}"
+            losetup -d "${LOOPDEV}"
+            exit 1
+        fi
+        echo "[rootfs] 已确认是 Fedora 根（/etc + /usr/bin/bash 都在）"
+        ls -la /mnt/src/usr/sbin/init /mnt/src/sbin /mnt/src/bin 2>/dev/null || true
 
         # ⑤ 新建 ext4 镜像（30G，和 parameter.txt 的 rootfs 分区一致）
         rm -f rootfs_ext4.img
@@ -233,7 +267,7 @@ if [ "${set_vendor}" = "fedora" ]; then
         # ⑨ 卸载
         umount /mnt/dst
         umount /mnt/src
-        vgchange -an 2>/dev/null || true
+        vgchange -an "${VG_NAME}" 2>/dev/null || true
         losetup -d "${LOOPDEV}" 2>/dev/null || true
 
         # ⑩ 替换
