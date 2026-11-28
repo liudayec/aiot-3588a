@@ -54,6 +54,48 @@
 set -u
 
 MNT="${1:-/mnt}"
+
+# ==========================================================================
+# ㉓ /sbin 保护（Fedora 43 实测：上游 rootfs 的 /sbin 是 0 字节空文件）
+#
+# 现象：
+#   Fedora-Server-Guest-Generic-43-1.6.aarch64.rar 解出来的 rootfs.img 里
+#   /sbin 不是目录也不是软链，是个 8 字节/0 字节的空文件。
+#   刷机后内核报：
+#     Starting init: /sbin/init exists but couldn't execute it (error -8)
+#     Kernel panic -> 9 秒后重启 -> 循环
+#
+# 修复：
+#   如果 /sbin 不是目录，删掉它，恢复成 usr/sbin 的软链（usr-merge 布局）。
+#   只检查、只修异常情况，正常的系统完全不动。
+# ==========================================================================
+if [ -d "$MNT" ]; then
+    if [ ! -d "$MNT/sbin" ]; then
+        echo "[fix_rootfs] /sbin 不是目录，修复中（上游镜像缺陷）"
+        rm -rf "$MNT/sbin" 2>/dev/null || true
+        if [ -d "$MNT/usr/sbin" ]; then
+            ln -sfn usr/sbin "$MNT/sbin"
+            echo "[fix_rootfs]   /sbin -> usr/sbin（软链）"
+        else
+            mkdir -p "$MNT/sbin"
+            echo "[fix_rootfs]   /sbin 重建为空目录（usr/sbin 不存在）"
+        fi
+    fi
+    # /bin /lib /lib64 同样检查（同批镜像可能一起坏）
+    for d in bin lib lib64; do
+        if [ ! -d "$MNT/$d" ] && [ -d "$MNT/usr/$d" ]; then
+            echo "[fix_rootfs] /$d 不是目录，修复为 -> usr/$d"
+            rm -rf "$MNT/$d" 2>/dev/null || true
+            ln -sfn "usr/$d" "$MNT/$d"
+        fi
+    done
+    # 最后确认 /sbin/init 或 /usr/sbin/init 存在
+    if [ ! -e "$MNT/usr/sbin/init" ] && [ ! -e "$MNT/sbin/init" ] && [ ! -e "$MNT/lib/systemd/systemd" ]; then
+        echo "[fix_rootfs] 警告: 找不到 init/systemd，这个 rootfs 可能不完整"
+    fi
+fi
+
+
 F="$MNT/etc/fstab"
 
 if [ ! -f "$F" ]; then
