@@ -950,28 +950,12 @@ IFEOF
 fi
 
 # ② UCI（OpenWrt / iStoreOS）
-if [ -f "$MNT/etc/config/network" ]; then
-    # 检查是否已有 eth0 配置
-    if ! grep -qE "option +ifname +'eth0'" "$MNT/etc/config/network" 2>/dev/null \
-       && ! grep -qE 'option +device +.eth0.' "$MNT/etc/config/network" 2>/dev/null; then
-        cat >> "$MNT/etc/config/network" <<'UCIEOF'
-
-# kdev: 板子网口（追加）
-config interface 'kdeth0'
-	option proto 'dhcp'
-	option device 'eth0'
-	option metric '50'
-
-config interface 'kdusb0'
-	option proto 'dhcp'
-	option device 'usb0'
-	option metric '600'
-UCIEOF
-        echo "[fix_rootfs] 已追加 OpenWrt UCI 配置"
-    else
-        echo "[fix_rootfs] OpenWrt 已有 eth0 配置，跳过"
-    fi
-fi
+#
+# 2026-11-28：这段旧的 UCI 追加逻辑已删除。
+# 原因：它会往 /etc/config/network 追加 config interface kdeth0/kdusb0，
+#       但后面 ㉒ 段的 OpenWrt 分支会用 cat > 整份覆盖写，
+#       追加的内容全部丢失，属于无效代码且容易误判。
+#       UCI 配置现在统一由 ㉒ 段（IS_OPENWRT 分支）负责。
 
 
 # ==========================================================================
@@ -1355,6 +1339,13 @@ config interface 'lan'
 	option device 'eth0'
 	option proto 'dhcp'
 	option hostname 'kdev'
+	option metric '50'
+
+config interface 'wan4g'
+	option device 'usb0'
+	option proto 'dhcp'
+	option metric '600'
+	option peerdns '0'
 UCILAN
         echo "[fix_rootfs] OpenWrt UCI: 已改（eth0 直接 DHCP）"
     else
@@ -1375,6 +1366,13 @@ config interface 'lan'
 	option device 'eth0'
 	option proto 'dhcp'
 	option hostname 'kdev'
+	option metric '50'
+
+config interface 'wan4g'
+	option device 'usb0'
+	option proto 'dhcp'
+	option metric '600'
+	option peerdns '0'
 UCINEW
         echo "[fix_rootfs] OpenWrt UCI: 新建 /etc/config/network（eth0 DHCP）"
     fi
@@ -1602,27 +1600,94 @@ P4GN
     # ---------- 4. procd 定时器：三网口自动选路 ----------
     cat > "$MNT/usr/bin/wan-failover.sh" <<'WFSH'
 #!/bin/sh
+# OpenWrt 版 wan-failover
+#
+# 2026-11-28 v3：
+#   现在 /etc/config/network 里给 lan(eth0) 和 wan4g(usb0) 都配了 static metric
+#   （lan=50, wan4g=600），netifd 会自动按 metric 安装默认路由。
+#
+#   所以这里不再"删路由重建"（那样会丢失 usb0 的动态网关），
+#   只在需要切换优先级时，通过 uci 改 metric 并 reload。
+#
+#   逻辑：
+#     ① 按 eth0 > wlan0 > usb0 找第一个能上网的（winner）
+#     ② 如果当前 metric 配置和 winner 不一致，改 uci 并 reload
+#     ③ 一致就什么都不做
+
 TEST_HOSTS="223.5.5.5 8.8.8.8"
-IFS=" "
-for ifc in eth0 wlan0 usb0; do
-    [ -d "/sys/class/net/$ifc" ] || continue
-    if ! ip -4 addr show "$ifc" 2>/dev/null | grep -q "inet "; then continue; fi
-    ok=0
-    for h in $TEST_HOSTS; do
-        ping -c 1 -W 2 -I "$ifc" "$h" >/dev/null 2>&1 && { ok=1; break; }
+CAND_IFS="eth0 wlan0 usb0"
+GOOD_METRIC=50
+BAD_METRIC=600
+
+# UCI 接口名映射（现在的配置）
+uci_name() {
+    case "$1" in
+        eth0)  echo lan ;;
+        wlan0) echo lan   ;;   # wlan0 还没独立接口，暂用 lan
+        usb0)  echo wan4g ;;
+        *)     echo "" ;;
+    esac
+}
+
+# 判断接口能否上网
+net_ok() {
+    _i="$1"
+    [ -d "/sys/class/net/$_i" ] || return 1
+    ip -4 addr show "$_i" 2>/dev/null | grep -q "inet " || return 1
+    for _h in $TEST_HOSTS; do
+        ping -c 1 -W 2 -I "$_i" "$_h" >/dev/null 2>&1 && return 0
     done
-    if [ "$ok" = "1" ]; then
-        gw=$(ip route show default dev "$ifc" 2>/dev/null | awk '{print $3}' | head -1)
-        if [ -z "$gw" ]; then
-            # DHCP 客户端路由可能没有默认项，从 ifconfig 推
-            gw=""
-        fi
-        [ -n "$gw" ] && ip route replace default via "$gw" dev "$ifc" metric 50 2>/dev/null
-        logger -t wan-failover "winner=$ifc"
-        exit 0
+    return 1
+}
+
+# 取接口当前 UCI metric
+uci_metric() {
+    _n=$(uci_name "$1")
+    [ -z "$_n" ] && { echo ""; return; }
+    uci -q get "network.$_n.metric" 2>/dev/null || echo ""
+}
+
+# 设置 UCI metric
+uci_set_metric() {
+    _i="$1"
+    _m="$2"
+    _n=$(uci_name "$_i")
+    [ -z "$_n" ] && return 0
+    uci -q get "network.$_n" >/dev/null 2>&1 || return 0
+    _cur=$(uci -q get "network.$_n.metric" 2>/dev/null)
+    [ "$_cur" = "$_m" ] && return 0
+    uci set "network.$_n.metric=$_m" 2>/dev/null || return 0
+    echo "changed"
+}
+
+# 找 winner
+WINNER=""
+for ifc in $CAND_IFS; do
+    if net_ok "$ifc"; then
+        WINNER="$ifc"
+        break
     fi
 done
-logger -t wan-failover "winner=none"
+
+CHANGED=""
+for ifc in $CAND_IFS; do
+    [ -d "/sys/class/net/$ifc" ] || continue
+    ip -4 addr show "$ifc" 2>/dev/null | grep -q "inet " || continue
+    if [ "$ifc" = "$WINNER" ]; then
+        r=$(uci_set_metric "$ifc" "$GOOD_METRIC")
+    else
+        r=$(uci_set_metric "$ifc" "$BAD_METRIC")
+    fi
+    [ -n "$r" ] && CHANGED="yes"
+done
+
+if [ -n "$CHANGED" ]; then
+    uci commit network 2>/dev/null
+    ubus call network reload 2>/dev/null || /etc/init.d/network reload 2>/dev/null
+    logger -t wan-failover "winner=${WINNER:-none} metric 已切换，network reload"
+else
+    logger -t wan-failover "winner=${WINNER:-none} 无需变更"
+fi
 WFSH
     chmod 755 "$MNT/usr/bin/wan-failover.sh" 2>/dev/null || true
 
