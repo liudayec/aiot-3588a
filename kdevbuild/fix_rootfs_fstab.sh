@@ -1449,33 +1449,7 @@ UCINEW
     fi
     echo "[fix_rootfs] OpenWrt: dnsmasq 上游 = 223.5.5.5 / 114.114.114.114"
 
-    # ---------- 2. procd 服务：4G 电源（nca9555 + 模块复位） ----------
-    cat > "$MNT/etc/init.d/trim-4g-power" <<'P4GP'
-#!/bin/sh /etc/rc.common
-START=20
-STOP=90
-USE_PROCD=1
-
-start_service() {
-    procd_open_instance
-    procd_set_param command /bin/sh -c '
-        # nca9555 @ I2C6 0x20: pin0=usb0_power, pin3=4g_reset(低有效), pin5=4g_power, pin8=4g_disable
-        [ -d /sys/class/gpio/gpio512 ] || echo 512 > /sys/class/gpio/export 2>/dev/null
-        sleep 1
-        echo 0 > /sys/class/gpio/gpio512/direction 2>/dev/null
-        echo 1 > /sys/class/gpio/gpio512/value 2>/dev/null
-        sleep 8
-        # 等 ttyUSB2 出现
-        i=0
-        while [ $i -lt 30 ] && [ ! -e /dev/ttyUSB2 ]; do sleep 2; i=$((i+1)); done
-        sleep 5
-        exit 0
-    '
-    procd_set_param respawn 3600 5 0
-    procd_close_instance
-}
-P4GP
-    chmod 755 "$MNT/etc/init.d/trim-4g-power" 2>/dev/null || true
+    # （旧的 trim-4g-power 定义已删除，见下方 2c 段的完整版本）
 
     # ---------- 2b. procd：nca9555 全引脚初始化（8 个脚） ----------
     #
