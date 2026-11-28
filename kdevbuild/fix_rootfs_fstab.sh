@@ -1120,5 +1120,202 @@ ln -sf ../trim-vol-heal.service \
 echo "[fix_rootfs] 已装 trim-vol-heal（预建 /volN + 兜底挂载）"
 
 
+
+# ==========================================================================
+# ㉒ OpenWrt / iStoreOS 适配（procd 服务 + UCI 网络）
+#
+# 背景：
+#   OpenWrt 系用 procd 而非 systemd，我们的 9 个 .service 全部不生效。
+#   实测 OpenWrt 24.10.5 刷完：
+#     - eth0 link 不起来（默认路由器模式，br-lan 网桥 + 192.168.1.1 静态）
+#     - 4G 模块不上电（trim-4g-power 没跑）
+#     - 三网口自动选路没有
+#
+# 本段只在检测到 OpenWrt（存在 /etc/init.d 且无 systemd）时执行，
+# 不影响其它 11 个 systemd 系统。
+# ==========================================================================
+if [ -d "$MNT/etc/init.d" ] && [ ! -d "$MNT/etc/systemd/system" ] && [ ! -x "$MNT/lib/systemd/systemd" ]; then
+    echo "[fix_rootfs] 检测到 OpenWrt，安装 procd 服务"
+
+    # ---------- 1. UCI 网络：eth0 直接 DHCP，不走 br-lan 网桥 ----------
+    UCI="$MNT/etc/config/network"
+    if [ -f "$UCI" ]; then
+        cp -f "$UCI" "$UCI.bak" 2>/dev/null || true
+        # 删掉所有 br-lan 相关的 device 块
+        awk '
+            BEGIN { skip=0 }
+            /^config device$/ { skip=1; next }
+            /^config / { skip=0 }
+            !skip { print }
+        ' "$UCI.bak" > "$UCI"
+
+        # 重写 lan 段
+        awk '
+            BEGIN { inlan=0 }
+            /^config interface .lan.$/ { inlan=1; print; next }
+            inlan && /^config / { inlan=0 }
+            inlan { next }
+            { print }
+        ' "$UCI" > "$UCI.tmp" && mv -f "$UCI.tmp" "$UCI"
+
+        cat >> "$UCI" <<'UCILAN'
+
+config interface 'lan'
+	option device 'eth0'
+	option proto 'dhcp'
+	option hostname 'kdev'
+UCILAN
+        echo "[fix_rootfs] OpenWrt UCI: eth0 直接 DHCP"
+    fi
+
+    # ---------- 2. procd 服务：4G 电源（nca9555 + 模块复位） ----------
+    cat > "$MNT/etc/init.d/trim-4g-power" <<'P4GP'
+#!/bin/sh /etc/rc.common
+START=20
+STOP=90
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /bin/sh -c '
+        # nca9555 @ I2C6 0x20: pin0=usb0_power, pin3=4g_reset(低有效), pin5=4g_power, pin8=4g_disable
+        [ -d /sys/class/gpio/gpio512 ] || echo 512 > /sys/class/gpio/export 2>/dev/null
+        sleep 1
+        echo 0 > /sys/class/gpio/gpio512/direction 2>/dev/null
+        echo 1 > /sys/class/gpio/gpio512/value 2>/dev/null
+        sleep 8
+        # 等 ttyUSB2 出现
+        i=0
+        while [ $i -lt 30 ] && [ ! -e /dev/ttyUSB2 ]; do sleep 2; i=$((i+1)); done
+        sleep 5
+        exit 0
+    '
+    procd_set_param respawn 3600 5 0
+    procd_close_instance
+}
+P4GP
+    chmod 755 "$MNT/etc/init.d/trim-4g-power" 2>/dev/null || true
+
+    # ---------- 3. procd 服务：4G 拨号 + IP ----------
+    cat > "$MNT/etc/init.d/trim-4g-net" <<'P4GN'
+#!/bin/sh /etc/rc.common
+START=30
+STOP=89
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /bin/sh -c '
+        D=/dev/ttyUSB2
+        i=0
+        while [ ! -e $D ] && [ $i -lt 40 ]; do sleep 2; i=$((i+1)); done
+        [ -e $D ] || exit 0
+        sleep 12
+        printf "AT+QICSGP=1,1,\"ctnet\",\"ctnet@mycdma.cn\",\"ctnet@mycdma.cn\",0\r" > $D
+        sleep 2
+        printf "AT+QIDEACT=1\r" > $D
+        sleep 3
+        printf "AT+QIACT=1\r" > $D
+        sleep 6
+        printf "AT+QNETDEVCTL=1,1,1\r" > $D
+        sleep 3
+        ip link set usb0 up 2>/dev/null
+        i=0
+        while [ $i -lt 20 ]; do
+            if udhcpc -i usb0 -q -n -t 3 -T 3 >/dev/null 2>&1; then break; fi
+            sleep 3
+            i=$((i+1))
+        done
+        exit 0
+    '
+    procd_set_param respawn 3600 5 0
+    procd_close_instance
+}
+P4GN
+    chmod 755 "$MNT/etc/init.d/trim-4g-net" 2>/dev/null || true
+
+    # ---------- 4. procd 定时器：三网口自动选路 ----------
+    cat > "$MNT/usr/bin/wan-failover.sh" <<'WFSH'
+#!/bin/sh
+TEST_HOSTS="223.5.5.5 8.8.8.8"
+IFS=" "
+for ifc in eth0 wlan0 usb0; do
+    [ -d "/sys/class/net/$ifc" ] || continue
+    if ! ip -4 addr show "$ifc" 2>/dev/null | grep -q "inet "; then continue; fi
+    ok=0
+    for h in $TEST_HOSTS; do
+        ping -c 1 -W 2 -I "$ifc" "$h" >/dev/null 2>&1 && { ok=1; break; }
+    done
+    if [ "$ok" = "1" ]; then
+        gw=$(ip route show default dev "$ifc" 2>/dev/null | awk '{print $3}' | head -1)
+        if [ -z "$gw" ]; then
+            # DHCP 客户端路由可能没有默认项，从 ifconfig 推
+            gw=""
+        fi
+        [ -n "$gw" ] && ip route replace default via "$gw" dev "$ifc" metric 50 2>/dev/null
+        logger -t wan-failover "winner=$ifc"
+        exit 0
+    fi
+done
+logger -t wan-failover "winner=none"
+WFSH
+    chmod 755 "$MNT/usr/bin/wan-failover.sh" 2>/dev/null || true
+
+    cat > "$MNT/etc/init.d/trim-wan-failover" <<'P4WF'
+#!/bin/sh /etc/rc.common
+START=99
+STOP=10
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /bin/sh -c '
+        sleep 20
+        while true; do
+            /usr/bin/wan-failover.sh
+            sleep 10
+        done
+    '
+    procd_set_param respawn 3600 5 0
+    procd_close_instance
+}
+P4WF
+    chmod 755 "$MNT/etc/init.d/trim-wan-failover" 2>/dev/null || true
+
+    # ---------- 5. procd：WiFi 兜底 ----------
+    cat > "$MNT/etc/init.d/trim-wifi-guard" <<'P4WG'
+#!/bin/sh /etc/rc.common
+START=95
+STOP=15
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /bin/sh -c '
+        sleep 30
+        while true; do
+            if [ ! -d /sys/class/net/wlan0 ]; then sleep 30; continue; fi
+            # OpenWrt 里 wifi 用 ubus，这里只做兜底 up
+            ip link set wlan0 up 2>/dev/null
+            sleep 30
+        done
+    '
+    procd_set_param respawn 3600 5 0
+    procd_close_instance
+}
+P4WG
+    chmod 755 "$MNT/etc/init.d/trim-wifi-guard" 2>/dev/null || true
+
+    # ---------- 6. 启用 ----------
+    for s in trim-4g-power trim-4g-net trim-wan-failover trim-wifi-guard; do
+        ln -sf "../init.d/$s" "$MNT/etc/rc.d/S99$s" 2>/dev/null || true
+    done
+
+    echo "[fix_rootfs] OpenWrt procd 服务已装（4g-power / 4g-net / wan-failover / wifi-guard）"
+else
+    echo "[fix_rootfs] 非 OpenWrt，跳过 procd 安装"
+fi
+
+
 echo "[fix_rootfs] 全部完成"
 exit 0
