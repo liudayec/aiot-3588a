@@ -130,6 +130,24 @@ if [ -d "$MNT" ] && { [ -f "$MNT/usr/sbin/sshd" ] || [ -f "$MNT/usr/bin/ssh-keyg
     fi
 fi
 
+# ==========================================================================
+# ㉕ 确保 /usr/local/sbin 存在
+#
+# 2026-11-28 OpenWrt 构建日志暴露：
+#   /mnt/usr/local/sbin/trim-4g-ip.sh: No such file or directory
+#   /mnt/usr/local/sbin/wan-failover.sh: No such file or directory
+#   /mnt/usr/local/sbin/reboot-loader.sh: No such file or directory
+#   /mnt/usr/local/sbin/trim-fix-p5-flag.sh: No such file or directory
+#   /mnt/usr/local/sbin/trim-vol-heal.sh: No such file or directory
+#
+# 原因是后面 5 处 cat > $MNT/usr/local/sbin/xxx.sh 时目录还不存在。
+# 大部分系统 rootfs 里本来就有这个目录，看不出问题；
+# OpenWrt 这类精简 rootfs 没有，全部静默失败。
+# ==========================================================================
+if [ -d "$MNT" ]; then
+    mkdir -p "$MNT/usr/local/sbin" "$MNT/usr/local/bin" 2>/dev/null || true
+fi
+
 
 
 F="$MNT/etc/fstab"
@@ -1226,22 +1244,45 @@ echo "[fix_rootfs] 已装 trim-vol-heal（预建 /volN + 兜底挂载）"
 # 本段只在检测到 OpenWrt（存在 /etc/init.d 且无 systemd）时执行，
 # 不影响其它 11 个 systemd 系统。
 # ==========================================================================
-if [ -d "$MNT/etc/init.d" ] && [ ! -d "$MNT/etc/systemd/system" ] && [ ! -x "$MNT/lib/systemd/systemd" ]; then
+# 判断是否 OpenWrt/iStoreOS：
+#
+# 2026-11-28 实测各发行版 rootfs.img（7z 解包确认）：
+#
+#   系统          /sbin/reload_config   /lib/config/uci.sh   /lib/systemd/systemd
+#   OpenWrt            有                    有                   无
+#   iStoreOS           有                    有                   无
+#   Debian/Ubuntu      无                    无                   有
+#   fnOS/CentOS        无                    无                   无
+#
+# 注意不能用 /etc/config/network 判断：那是运行时由 bin/config_generate
+# 生成的，构建期挂载 rootfs 时还不存在。
+#
+# /sbin/reload_config 是 OpenWrt 的 UCI 重载脚本，其它发行版都没有，
+# 是最可靠的判据。
+IS_OPENWRT=0
+if [ -f "$MNT/sbin/reload_config" ] || [ -f "$MNT/lib/config/uci.sh" ]; then
+    IS_OPENWRT=1
+fi
+if [ "$IS_OPENWRT" = "1" ]; then
     echo "[fix_rootfs] 检测到 OpenWrt，安装 procd 服务"
 
     # ---------- 1. UCI 网络：eth0 直接 DHCP，不走 br-lan 网桥 ----------
+    #
+    # 2026-11-28 实测：构建期挂载 rootfs 时 /etc/config/network 还不存在！
+    # 它是运行时由 /bin/config_generate 生成的（板子上才有）。
+    # 所以这里不能只改，必须"不存在就创建"。
     UCI="$MNT/etc/config/network"
+    mkdir -p "$MNT/etc/config" 2>/dev/null || true
+
     if [ -f "$UCI" ]; then
+        # 已有（少数情况）：删 device 块 + 重写 lan 段
         cp -f "$UCI" "$UCI.bak" 2>/dev/null || true
-        # 删掉所有 br-lan 相关的 device 块
         awk '
             BEGIN { skip=0 }
             /^config device$/ { skip=1; next }
             /^config / { skip=0 }
             !skip { print }
         ' "$UCI.bak" > "$UCI"
-
-        # 重写 lan 段
         awk '
             BEGIN { inlan=0 }
             /^config interface .lan.$/ { inlan=1; print; next }
@@ -1249,7 +1290,6 @@ if [ -d "$MNT/etc/init.d" ] && [ ! -d "$MNT/etc/systemd/system" ] && [ ! -x "$MN
             inlan { next }
             { print }
         ' "$UCI" > "$UCI.tmp" && mv -f "$UCI.tmp" "$UCI"
-
         cat >> "$UCI" <<'UCILAN'
 
 config interface 'lan'
@@ -1257,7 +1297,27 @@ config interface 'lan'
 	option proto 'dhcp'
 	option hostname 'kdev'
 UCILAN
-        echo "[fix_rootfs] OpenWrt UCI: eth0 直接 DHCP"
+        echo "[fix_rootfs] OpenWrt UCI: 已改（eth0 直接 DHCP）"
+    else
+        # 不存在：整个写一份
+        # 注意：config_generate 生成时会检查已有 network 文件，
+        #       有的话它就不会覆盖，所以这份会保留下来。
+        cat > "$UCI" <<'UCINEW'
+config interface 'loopback'
+	option device 'lo'
+	option proto 'static'
+	option ipaddr '127.0.0.1'
+	option netmask '255.0.0.0'
+
+config globals 'globals'
+	option ula_prefix 'fd00::/48'
+
+config interface 'lan'
+	option device 'eth0'
+	option proto 'dhcp'
+	option hostname 'kdev'
+UCINEW
+        echo "[fix_rootfs] OpenWrt UCI: 新建 /etc/config/network（eth0 DHCP）"
     fi
 
     # ---------- 2. procd 服务：4G 电源（nca9555 + 模块复位） ----------
