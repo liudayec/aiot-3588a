@@ -192,40 +192,60 @@ if [ "${set_vendor}" = "fedora" ]; then
         LOOPDEV=$(losetup -f --show "${WORKDIR}/rockdev/rootfs.img")
         echo "[rootfs] loop: ${LOOPDEV}"
 
-        # ② 只激活镜像自己的 VG（systemVG），绝不碰宿主机的 github VG
+        # ② 激活 LVM 并精确定位 Fedora 的根 LV
         #
-        # 2026-11-29 首次实现踩坑：用 `lvs --noheadings -o lv_path | head -1`
-        # 抓到的是 workflow 自己用 LVM 搭的 /dev/github/runner（/builder 工作盘），
-        # 结果把工作盘当成 Fedora rootfs 打包了。
-        # 必须按镜像里 LVM 元数据写的 VG 名精确激活。
+        # 踩坑史：
+        #   v1  lvs -o lv_path | head -1
+        #       -> 抓到 /dev/github/runner（workflow 自己搭的 /builder 盘）
+        #   v2  grep '^\w+ {' 从元数据抓
+        #       -> 抓到 physical_volumes（是字段名不是 VG 名）
+        #
+        # v3 做法（最可靠）：全部激活后，用 blkid 按 XFS + 卷标找。
+        #   Fedora aarch64 的 XFS 超级块 fname 字段就是 "fedora"，
+        #   blkid 会显示 TYPE="xfs" LABEL="fedora"。
+        #   找不到就退回到"排除 github VG"的做法。
         vgscan --mknodes >/dev/null 2>&1 || true
+        vgchange -ay >/dev/null 2>&1 || true
 
-        # 从镜像元数据里读出 VG 名（默认 systemVG）
-        VG_NAME=$(dd if="${WORKDIR}/rockdev/rootfs.img" bs=1 skip=1024 count=65536 2>/dev/null \
-                  | tr -d '\0' | grep -oE '^[A-Za-z0-9_]+ \{' | head -1 | tr -d ' {')
-        if [ -z "${VG_NAME}" ]; then
-            VG_NAME="systemVG"
+        echo "[rootfs] 当前所有 LV:"
+        lvs --noheadings -o vg_name,lv_name,lv_size 2>/dev/null | sed 's/^/    /' || true
+
+        # ① 优先：blkid 找 XFS 且 LABEL=fedora
+        LV_PATH=$(blkid -o value -s TYPE 2>/dev/null >/dev/null; \
+                  for d in $(lvs --noheadings -o lv_path 2>/dev/null | tr -d ' '); do
+                      [ -b "$d" ] || continue
+                      _t=$(blkid -o value -s TYPE "$d" 2>/dev/null)
+                      _l=$(blkid -o value -s LABEL "$d" 2>/dev/null)
+                      if [ "$_t" = "xfs" ] && [ "$_l" = "fedora" ]; then
+                          echo "$d"; break
+                      fi
+                  done)
+
+        # ② 次选：任意 XFS 类型的 LV（排除 github VG）
+        if [ -z "${LV_PATH}" ]; then
+            for d in $(lvs --noheadings -o lv_path 2>/dev/null | tr -d ' '); do
+                [ -b "$d" ] || continue
+                case "$d" in /dev/github/*) continue ;; esac
+                _t=$(blkid -o value -s TYPE "$d" 2>/dev/null)
+                if [ "$_t" = "xfs" ]; then
+                    LV_PATH="$d"; break
+                fi
+            done
         fi
-        echo "[rootfs] 镜像 VG: ${VG_NAME}"
 
-        vgchange -ay "${VG_NAME}" >/dev/null 2>&1 || {
-            echo "[rootfs] vgchange -ay ${VG_NAME} 失败"
-            exit 1
-        }
-        echo "[rootfs] ${VG_NAME} 的 LV 列表:"
-        lvs --noheadings -o lv_path 2>/dev/null | grep -F "/${VG_NAME}/" || true
-
-        # ③ 找 LV 路径：只在这个 VG 内找，优先 LVRoot
-        LV_PATH="/dev/${VG_NAME}/LVRoot"
-        if [ ! -b "${LV_PATH}" ]; then
-            LV_PATH=$(lvs --noheadings -o lv_path 2>/dev/null | grep -F "/${VG_NAME}/" | head -1 | tr -d ' ')
+        # ③ 兜底：非 github VG 的第一个 LV
+        if [ -z "${LV_PATH}" ]; then
+            LV_PATH=$(lvs --noheadings -o lv_path 2>/dev/null | tr -d ' ' | grep -v '^/dev/github/' | head -1)
         fi
+
         if [ -z "${LV_PATH}" ] || [ ! -b "${LV_PATH}" ]; then
-            echo "[rootfs] 错误：${VG_NAME} 下找不到可用 LV"
+            echo "[rootfs] 错误：找不到镜像的根 LV"
             lvs
+            blkid
             exit 1
         fi
-        echo "[rootfs] LV: ${LV_PATH}"
+        VG_NAME=$(echo "${LV_PATH}" | awk -F/ '{print $3}')
+        echo "[rootfs] VG: ${VG_NAME}  LV: ${LV_PATH}"
 
         # ④ 挂 XFS LV 到 /mnt/src，并校验确实是 Fedora 根
         mkdir -p /mnt/src
