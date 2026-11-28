@@ -1320,6 +1320,76 @@ UCINEW
         echo "[fix_rootfs] OpenWrt UCI: 新建 /etc/config/network（eth0 DHCP）"
     fi
 
+    # ---------- 1b. dnsmasq：关 rebind protection ----------
+    #
+    # 2026-11-28 实测：OpenWrt/iStoreOS 的 dnsmasq 开着 rebind_protection=1，
+    # 上游 DNS 是 192.168.137.1（私网），dnsmasq 判定为 DNS-rebind 攻击，
+    # 导致 nslookup 能拿到 IP 但同时报 NXDOMAIN，wget/curl 全失败：
+    #   dnsmasq: possible DNS-rebind attack detected: xxx
+    #   wget: Failed to send request: Operation not permitted
+    #
+    # 板子本来就是"上游是私网网关"的用法，必须关掉。
+    DHCPCFG="$MNT/etc/config/dhcp"
+    mkdir -p "$MNT/etc/config" 2>/dev/null || true
+    if [ -f "$DHCPCFG" ]; then
+        if grep -q "rebind_protection" "$DHCPCFG"; then
+            sed -i "s/option rebind_protection '1'/option rebind_protection '0'/" "$DHCPCFG"
+        else
+            # 没有这一项，加到 dnsmasq 段末尾
+            awk '
+                /^config dnsmasq/ { ind=1 }
+                ind && /^$/ { print "\toption rebind_protection \x270\x27"; ind=0 }
+                { print }
+            ' "$DHCPCFG" > "$DHCPCFG.tmp" && mv -f "$DHCPCFG.tmp" "$DHCPCFG"
+        fi
+    fi
+    # 同时关掉 domainneeded（避免 .lan 域名被强制本地解析）
+    if [ -f "$DHCPCFG" ]; then
+        sed -i "s/option domainneeded '1'/option domainneeded '0'/" "$DHCPCFG" 2>/dev/null || true
+    fi
+    echo "[fix_rootfs] OpenWrt: 已关 dnsmasq rebind_protection / domainneeded"
+
+    # 2026-11-28 实测：PC 的 ICS DNS（192.168.137.1）对 baidu.com 会
+    # 先返回 A 记录、再追加一个 NXDOMAIN，dnsmasq 缓存后返回给客户端，
+    # 导致 ping/wget 全部失败：
+    #   nslookup baidu.com 192.168.137.1 → 有 IP，但末尾 ** can't find: NXDOMAIN
+    #   nslookup baidu.com 223.5.5.5     → 干净
+    #   resolv.conf 改成 223.5.5.5 → ping baidu.com 成功 30ms
+    #
+    # 修复：给 dnsmasq 显式指定公共 DNS，忽略 DHCP 分下来的上游。
+    #   noresolv=1        不读 /tmp/resolv.conf.auto
+    #   server=223.5.5.5  显式上游
+    #   server=114.114.114.114
+    uci_dns() {
+        # 优先用 uci 命令写（构建期没有 uci 也能直接改文件）
+        if command -v uci >/dev/null 2>&1; then
+            uci -c "$MNT/etc/config" set dhcp.@dnsmasq[0].noresolv=1
+            uci -c "$MNT/etc/config" -q delete dhcp.@dnsmasq[0].server 2>/dev/null || true
+            uci -c "$MNT/etc/config" add_list dhcp.@dnsmasq[0].server='223.5.5.5'
+            uci -c "$MNT/etc/config" add_list dhcp.@dnsmasq[0].server='114.114.114.114'
+            uci -c "$MNT/etc/config" commit dhcp
+        fi
+    }
+    uci_dns
+    # 构建期没有 uci 时，直接改文件
+    if [ -f "$DHCPCFG" ] && ! grep -q "noresolv" "$DHCPCFG"; then
+        # 在第一个 config dnsmasq 段里追加三项
+        awk '
+            BEGIN { done=0 }
+            /^config dnsmasq/ && !done {
+                print
+                print "\toption noresolv \x271\x27"
+                print "\tlist server \x27223.5.5.5\x27"
+                print "\tlist server \x27114.114.114.114\x27"
+                done=1
+                next
+            }
+            { print }
+        ' "$DHCPCFG" > "$DHCPCFG.tmp" && mv -f "$DHCPCFG.tmp" "$DHCPCFG"
+        echo "[fix_rootfs] OpenWrt: 直接写入 dnsmasq noresolv + 公共 DNS"
+    fi
+    echo "[fix_rootfs] OpenWrt: dnsmasq 上游 = 223.5.5.5 / 114.114.114.114"
+
     # ---------- 2. procd 服务：4G 电源（nca9555 + 模块复位） ----------
     cat > "$MNT/etc/init.d/trim-4g-power" <<'P4GP'
 #!/bin/sh /etc/rc.common
@@ -1346,6 +1416,106 @@ start_service() {
     procd_close_instance
 }
 P4GP
+    chmod 755 "$MNT/etc/init.d/trim-4g-power" 2>/dev/null || true
+
+    # ---------- 2b. procd：nca9555 全引脚初始化（8 个脚） ----------
+    #
+    # 2026-11-28 实测：OpenWrt 上只看到 gpio-512/513/516/519 四个脚，
+    # 缺 pin1/2/4/6/7/8，4G 模块上不了电（ttyUSB 不出现）。
+    # nca9555 @ I2C6 地址 0x20，base GPIO = 512。
+    #
+    # 引脚定义（参考 systemd 版 trim-nca9555-all）：
+    #   pin0 = usb0_power     (512)  1=开
+    #   pin1 = (未用)         (513)
+    #   pin2 = (未用)         (514)
+    #   pin3 = 4g_reset       (515)  低有效，正常=1
+    #   pin4 = (未用)         (516)
+    #   pin5 = 4g_power       (517)  1=开
+    #   pin6 = (未用)         (518)
+    #   pin7 = (未用)         (519)
+    #   pin8 = 4g_disable     (520)  0=允许工作
+    cat > "$MNT/etc/init.d/trim-nca9555" <<'PNCA'
+#!/bin/sh /etc/rc.common
+START=18
+STOP=91
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /bin/sh -c '
+        # 完全照抄 systemd 版 trim-nca9555-all.service 的引脚设置。
+        #
+        # 2026-11-28 OpenWrt 实测教训：
+        #   我第一版自己"想当然"写了 4g_reset 脉冲(0->0.2s->1)、
+        #   4g_disable=0，结果 4G 模块被识别成 MARVELL WUKONG(2ecc:3001)
+        #   然后立刻 disconnect，ttyUSB 一个都不出。
+        #
+        #   systemd 版实测可用的正确做法（不要动）：
+        #     pin0 usb0_power = 1
+        #     pin3 4g_reset   = 0（ACTIVE_LOW，保持低）
+        #     pin5 4g_power   = 1
+        #     pin8 4g_disable = 1（注意是 1！）
+        #     pin9/10/11/12/14 = 1
+        #   pin1/pin4/pin7 归 DTB 的 gpio-leds 管，绝不能碰。
+        for p in 0 3 5 8 9 10 11 12 14; do
+            g=$((512+p))
+            if [ ! -d /sys/class/gpio/gpio$g ]; then
+                echo $g > /sys/class/gpio/export 2>/dev/null
+                sleep 1
+            fi
+            if [ -d /sys/class/gpio/gpio$g ]; then
+                echo out > /sys/class/gpio/gpio$g/direction 2>/dev/null
+                echo 1 > /sys/class/gpio/gpio$g/value 2>/dev/null
+            fi
+        done
+        # pin3 单独拉低（ACTIVE_LOW 复位）
+        if [ -d /sys/class/gpio/gpio515 ]; then
+            echo out > /sys/class/gpio/gpio515/direction 2>/dev/null
+            echo 0 > /sys/class/gpio/gpio515/value 2>/dev/null
+        fi
+        logger -t trim-nca9555 "GPIO 已设置（照抄 systemd 版）"
+        # 等 ttyUSB 出现（最多 60 秒）
+        i=0
+        while [ $i -lt 60 ] && [ ! -e /dev/ttyUSB2 ]; do sleep 1; i=$((i+1)); done
+        if [ -e /dev/ttyUSB2 ]; then
+            logger -t trim-nca9555 "ttyUSB2 就绪（${i} 秒）"
+        else
+            logger -t trim-nca9555 "警告: ${i} 秒后 ttyUSB2 仍未出现"
+        fi
+        exit 0
+    '
+    procd_set_param respawn 3600 5 0
+    procd_close_instance
+}
+PNCA
+    chmod 755 "$MNT/etc/init.d/trim-nca9555" 2>/dev/null || true
+    ln -sf "../init.d/trim-nca9555" "$MNT/etc/rc.d/S18trim-nca9555" 2>/dev/null || true
+
+    # ---------- 2c. trim-4g-power 改成只做后续等待（电源交给 nca9555） ----------
+    cat > "$MNT/etc/init.d/trim-4g-power" <<'P4GP2'
+#!/bin/sh /etc/rc.common
+START=22
+STOP=88
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /bin/sh -c '
+        # 电源由 trim-nca9555(START=18) 负责，这里只等 ttyUSB 就绪
+        i=0
+        while [ $i -lt 70 ] && [ ! -e /dev/ttyUSB2 ]; do sleep 1; i=$((i+1)); done
+        if [ -e /dev/ttyUSB2 ]; then
+            logger -t trim-4g-power "ttyUSB2 就绪（等了 ${i} 秒）"
+        else
+            logger -t trim-4g-power "警告: 等了 ${i} 秒 ttyUSB2 仍未出现"
+        fi
+        sleep 3
+        exit 0
+    '
+    procd_set_param respawn 3600 5 0
+    procd_close_instance
+}
+P4GP2
     chmod 755 "$MNT/etc/init.d/trim-4g-power" 2>/dev/null || true
 
     # ---------- 3. procd 服务：4G 拨号 + IP ----------
@@ -1462,6 +1632,8 @@ P4WG
     for s in trim-4g-power trim-4g-net trim-wan-failover trim-wifi-guard; do
         ln -sf "../init.d/$s" "$MNT/etc/rc.d/S99$s" 2>/dev/null || true
     done
+    # nca9555 要在最前面（START=18），用 S18 前缀
+    ln -sf "../init.d/trim-nca9555" "$MNT/etc/rc.d/S18trim-nca9555" 2>/dev/null || true
 
     echo "[fix_rootfs] OpenWrt procd 服务已装（4g-power / 4g-net / wan-failover / wifi-guard）"
 else
