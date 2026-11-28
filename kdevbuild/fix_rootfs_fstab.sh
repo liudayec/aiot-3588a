@@ -89,9 +89,36 @@ if [ -d "$MNT" ]; then
             ln -sfn "usr/$d" "$MNT/$d"
         fi
     done
-    # 最后确认 /sbin/init 或 /usr/sbin/init 存在
-    if [ ! -e "$MNT/usr/sbin/init" ] && [ ! -e "$MNT/sbin/init" ] && [ ! -e "$MNT/lib/systemd/systemd" ]; then
-        echo "[fix_rootfs] 警告: 找不到 init/systemd，这个 rootfs 可能不完整"
+    # 2026-11-29 Fedora 43 实测根因：
+    #   Fedora 的 rootfs 里：
+    #     /sbin       -> usr/sbin       （软链，正常）
+    #     /usr/lib/systemd/systemd      （存在，147KB 可执行）
+    #     但 /usr/sbin/init             （不存在！）
+    #   内核找 init 的顺序是 /sbin/init、/etc/init、/bin/init，
+    #   /sbin 指向 usr/sbin，所以最终找 /usr/sbin/init → 找不到 →
+    #   "Kernel panic - not syncing: No working init found"
+    #
+    #   Ubuntu 有 /usr/sbin/init（软链到 ../lib/systemd/systemd），所以正常。
+    #
+    # 修复：systemd 二进制存在但 init 软链缺失时，补一个。
+    if [ ! -e "$MNT/usr/sbin/init" ] && [ ! -e "$MNT/sbin/init" ]; then
+        if [ -e "$MNT/usr/lib/systemd/systemd" ]; then
+            echo "[fix_rootfs] /usr/sbin/init 缺失但 systemd 存在，补软链"
+            mkdir -p "$MNT/usr/sbin" 2>/dev/null || true
+            ln -sfn ../lib/systemd/systemd "$MNT/usr/sbin/init" 2>/dev/null || true
+            if [ -e "$MNT/usr/sbin/init" ] || [ -L "$MNT/usr/sbin/init" ]; then
+                echo "[fix_rootfs]   /usr/sbin/init -> ../lib/systemd/systemd"
+            else
+                echo "[fix_rootfs]   警告: 软链创建失败，改用硬拷贝"
+                cp -f "$MNT/usr/lib/systemd/systemd" "$MNT/usr/sbin/init" 2>/dev/null || true
+            fi
+        elif [ -e "$MNT/lib/systemd/systemd" ]; then
+            echo "[fix_rootfs] /usr/sbin/init 缺失但 systemd 存在（非 usr-merge），补软链"
+            mkdir -p "$MNT/usr/sbin" 2>/dev/null || true
+            ln -sfn ../../lib/systemd/systemd "$MNT/usr/sbin/init" 2>/dev/null || true
+        else
+            echo "[fix_rootfs] 警告: 既没有 init 也没有 systemd，这个 rootfs 不完整"
+        fi
     fi
 fi
 
