@@ -31,7 +31,7 @@ jobs:
           - set_vendor: kali
             set_rootfs: kali-linux-2025.4-cloud-genericcloud-arm64.rar
           - set_vendor: fedora
-            set_rootfs: Fedora-Server-Guest-Generic-43-1.6.aarch64.rar
+            set_rootfs: fedora_43_aarch64.rar
           - set_vendor: debian
             set_rootfs: debian_trixie_13_arm64.rar
           - set_vendor: rockylinux

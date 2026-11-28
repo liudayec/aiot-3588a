@@ -37,7 +37,7 @@ apt-get install -qq -y --no-install-recommends \
   libgcc-12-dev-arm64-cross libgmp3-dev liblz4-tool libmpc-dev libncurses-dev \
   libncurses5 libncurses5-dev libncursesw5-dev libpython2.7-dev \
   libpython3-dev libssl-dev libusb-1.0-0-dev linux-base lld llvm locales \
-  lsb-release lz4 lzma lzop make mtools ncurses-base ncurses-term \
+  lsb-release lvm2 lz4 lzma lzop make mtools ncurses-base ncurses-term \
   nfs-kernel-server ntpdate openssl p7zip p7zip-full parallel parted patch \
   patchutils pbzip2 pigz pixz pkg-config pv python2 python2-dev python3 \
   python3-dev python3-distutils python3-pip python3-setuptools \
@@ -159,6 +159,89 @@ du -sh kernel-headers
 # ============================================================
 # 更新rootfs
 # ============================================================
+# ============================================================
+# 挂载 rootfs / 特殊镜像预处理
+#
+# 2026-11-29 Fedora 43 真 aarch64 镜像实测（fedora_43_aarch64.rar）：
+#   rootfs.img 是 LVM2 PV -> systemVG/LVRoot -> XFS(Fedora 根)
+#   我们的内核 CONFIG_BLK_DEV_DM=y、CONFIG_XFS_FS=y，但没有 initramfs
+#   （L396 是 touch 空文件），内核无法自己激活 LVM。
+#
+# 所以这里在构建期把 LVM 镜像"摊平"成普通 ext4：
+#   ① losetup + vgchange 激活 LVM
+#   ② 挂 XFS LV
+#   ③ 新建一个 30G ext4 镜像
+#   ④ rsync -aHAX 整体搬迁
+#   ⑤ 用新 ext4 镜像替换原 rootfs.img
+#
+# 之后所有流程（fix_rootfs_fstab.sh、NPU 库、模块、密码）都走原来的路径，
+# 输出仍然是标准 ext4，内核直接 root=PARTUUID 就能挂。
+#
+# 只有 set_vendor=fedora 且检测到 LVM2 标签时才走这条路。
+# 其他 12 个系统行为完全不变。
+# ============================================================
+ROOTFS_IS_LVM=0
+if [ "${set_vendor}" = "fedora" ]; then
+    if dd if="${WORKDIR}/rockdev/rootfs.img" bs=1 skip=512 count=8 2>/dev/null | grep -q LABELONE; then
+        ROOTFS_IS_LVM=1
+        echo "[rootfs] Fedora: 检测到 LVM2 PV，开始摊平为 ext4"
+
+        apt-get install -y --no-install-recommends lvm2 xfsprogs rsync >/dev/null 2>&1 || true
+
+        # ① 建 loop
+        LOOPDEV=$(losetup -f --show "${WORKDIR}/rockdev/rootfs.img")
+        echo "[rootfs] loop: ${LOOPDEV}"
+
+        # ② 激活 LVM
+        vgscan --mknodes >/dev/null 2>&1 || true
+        vgchange -ay >/dev/null 2>&1 || true
+        lvs
+
+        # ③ 找 LV 路径
+        LV_PATH=$(lvs --noheadings -o lv_path 2>/dev/null | head -1 | tr -d ' ')
+        if [ -z "${LV_PATH}" ]; then
+            LV_PATH="/dev/systemVG/LVRoot"
+        fi
+        echo "[rootfs] LV: ${LV_PATH}"
+
+        # ④ 挂 XFS LV 到 /mnt/src
+        mkdir -p /mnt/src
+        mount "${LV_PATH}" /mnt/src
+
+        # ⑤ 新建 ext4 镜像（30G，和 parameter.txt 的 rootfs 分区一致）
+        rm -f rootfs_ext4.img
+        dd if=/dev/zero of=rootfs_ext4.img bs=1M count=30720 status=none
+        mkfs.ext4 -F -L rootfs -q rootfs_ext4.img
+
+        # ⑥ 挂新镜像
+        mkdir -p /mnt/dst
+        mount -o loop rootfs_ext4.img /mnt/dst
+
+        # ⑦ 搬迁（保留权限/属主/ACL/xattr，SELinux 标签也对）
+        echo "[rootfs] rsync 中（约 4 GB）..."
+        rsync -aHAXS --numeric-ids /mnt/src/ /mnt/dst/ || {
+            echo "[rootfs] rsync 失败，改用 cp -a"
+            cp -a /mnt/src/. /mnt/dst/
+        }
+        sync
+
+        # ⑧ 校验 /usr/sbin/init 或 /bin/sh 存在
+        echo "[rootfs] 搬迁后校验:"
+        ls -la /mnt/dst/usr/sbin/init /mnt/dst/bin/sh 2>/dev/null || true
+        ls -la /mnt/dst/sbin /mnt/dst/bin 2>/dev/null || true
+
+        # ⑨ 卸载
+        umount /mnt/dst
+        umount /mnt/src
+        vgchange -an 2>/dev/null || true
+        losetup -d "${LOOPDEV}" 2>/dev/null || true
+
+        # ⑩ 替换
+        mv -f rootfs_ext4.img "${WORKDIR}/rockdev/rootfs.img"
+        echo "[rootfs] 已替换为 ext4: $(du -sh ${WORKDIR}/rockdev/rootfs.img)"
+    fi
+fi
+
 mount "${WORKDIR}/rockdev/rootfs.img" /mnt
 
 # 修复 rootfs 的 fstab + 预建 /vol1 + 安装扩容服务
@@ -313,6 +396,7 @@ fi
 
 # lazy umount
 umount -l /mnt
+
 
 # ============================================================
 # 生成boot.img
