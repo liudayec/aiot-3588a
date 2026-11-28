@@ -1500,22 +1500,23 @@ STOP=91
 USE_PROCD=1
 
 start_service() {
+    # 2026-11-28 OpenWrt 实测教训：
+    #   原来写 respawn 3600 5 0，脚本 exit 0 后 procd 认为进程退出，
+    #   5 秒后重启，导致 GPIO 每 5 秒被重设一次，4G 模块永远无法完成
+    #   bootloader(2ecc:3001) → 正常(2c7c:6005) 的 8 秒过渡。
+    #   日志证据：trim-nca9555: GPIO 已设置（照抄 systemd 版）每 5 秒一条。
+    #
+    #   systemd 版是 Type=oneshot + RemainAfterExit=yes，只执行一次。
+    #   procd 对应写法：respawn 0 0 0（不重启）。
     procd_open_instance
     procd_set_param command /bin/sh -c '
         # 完全照抄 systemd 版 trim-nca9555-all.service 的引脚设置。
-        #
-        # 2026-11-28 OpenWrt 实测教训：
-        #   我第一版自己"想当然"写了 4g_reset 脉冲(0->0.2s->1)、
-        #   4g_disable=0，结果 4G 模块被识别成 MARVELL WUKONG(2ecc:3001)
-        #   然后立刻 disconnect，ttyUSB 一个都不出。
-        #
-        #   systemd 版实测可用的正确做法（不要动）：
-        #     pin0 usb0_power = 1
-        #     pin3 4g_reset   = 0（ACTIVE_LOW，保持低）
-        #     pin5 4g_power   = 1
-        #     pin8 4g_disable = 1（注意是 1！）
-        #     pin9/10/11/12/14 = 1
-        #   pin1/pin4/pin7 归 DTB 的 gpio-leds 管，绝不能碰。
+        #   pin0 usb0_power = 1
+        #   pin3 4g_reset   = 0（ACTIVE_LOW 保持低）
+        #   pin5 4g_power   = 1
+        #   pin8 4g_disable = 1
+        #   pin9/10/11/12/14 = 1
+        #   pin1/pin4/pin7 归 DTB 的 gpio-leds，绝不碰
         for p in 0 3 5 8 9 10 11 12 14; do
             g=$((512+p))
             if [ ! -d /sys/class/gpio/gpio$g ]; then
@@ -1527,15 +1528,14 @@ start_service() {
                 echo 1 > /sys/class/gpio/gpio$g/value 2>/dev/null
             fi
         done
-        # pin3 单独拉低（ACTIVE_LOW 复位）
         if [ -d /sys/class/gpio/gpio515 ]; then
             echo out > /sys/class/gpio/gpio515/direction 2>/dev/null
             echo 0 > /sys/class/gpio/gpio515/value 2>/dev/null
         fi
-        logger -t trim-nca9555 "GPIO 已设置（照抄 systemd 版）"
-        # 等 ttyUSB 出现（最多 60 秒）
+        logger -t trim-nca9555 "GPIO 已设置（一次性，不会重跑）"
+        # 等 ttyUSB 出现（最多 90 秒），只记录不重启
         i=0
-        while [ $i -lt 60 ] && [ ! -e /dev/ttyUSB2 ]; do sleep 1; i=$((i+1)); done
+        while [ $i -lt 90 ] && [ ! -e /dev/ttyUSB2 ]; do sleep 1; i=$((i+1)); done
         if [ -e /dev/ttyUSB2 ]; then
             logger -t trim-nca9555 "ttyUSB2 就绪（${i} 秒）"
         else
@@ -1543,7 +1543,8 @@ start_service() {
         fi
         exit 0
     '
-    procd_set_param respawn 3600 5 0
+    # 关键：respawn 0 0 0 = 只跑一次，不重启
+    procd_set_param respawn 0 0 0
     procd_close_instance
 }
 PNCA
@@ -1571,7 +1572,7 @@ start_service() {
         sleep 3
         exit 0
     '
-    procd_set_param respawn 3600 5 0
+    procd_set_param respawn 0 0 0   # oneshot，只跑一次
     procd_close_instance
 }
 P4GP2
@@ -1609,7 +1610,7 @@ start_service() {
         done
         exit 0
     '
-    procd_set_param respawn 3600 5 0
+    procd_set_param respawn 0 0 0   # oneshot，只跑一次
     procd_close_instance
 }
 P4GN
