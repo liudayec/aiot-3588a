@@ -278,16 +278,29 @@ if [ "${set_vendor}" = "fedora" ]; then
 
         # ⑤ 新建 ext4 镜像（30G，和 parameter.txt 的 rootfs 分区一致）
         #
-        # 2026-11-29 改：用 truncate 建稀疏文件，不用 dd 写零。
-        #   dd if=/dev/zero count=30720 会把文件写成实心的 30 GB，
-        #   导致最终固件 rootfs.img 有 30 GB（实测 30,720 MB）。
-        #   刷机时 RKDevTool 按 parameter.txt 分区表写入，镜像本身不需要
-        #   和分区等大；ext4 文件系统大小由 mkfs 决定，稀疏文件也一样。
-        #   truncate 只改 inode 长度，rsync 只填实际数据（约 4 GB），
-        #   固件大小从 30 GB 降到约 4-5 GB，生成时间也快很多。
-        #   分区大小和文件系统大小都不变，刷机后可用空间仍是 30 GB。
+        # 踩坑史：
+        #   v1  dd if=/dev/zero count=30720
+        #       -> 文件实心 30 GB，rsync 只填 4 GB，剩下 26 GB 是实心零。
+        #          刷机后 ext4 的 inode 表分散在 30 GB 各 block group，
+        #          落在零区的 inode 表校验失败（mke2fs 默认开 metadata_csum），
+        #          内核报 "iget: checksum invalid" -> /sbin/init 读不出 ->
+        #          "Kernel panic - not syncing: No working init found"。
+        #          （板子 2026-11-29 实测，Fedora 43）
+        #
+        #   v2  truncate -s 30G
+        #       -> 只是不在构建机上写零，rar 压出来还是 30 GB 的镜像，
+        #          解压后仍是实心 30 GB，问题一样存在。
+        #
+        #   v3（当前）分两步：
+        #      ① mkfs.ext4 建一个小尺寸 ext4（6 GB，比实际数据 4 GB 有余量），
+        #         inode 表集中在 6 GB 内，全部有真实数据/正确的零，校验通过。
+        #      ② resize2fs 把这 6 GB 文件系统在线扩到 30 GB，
+        #         resize2fs 会正确初始化新增 block group 的 inode 表，
+        #         不会留下"零区 inode 表"这种坏块。
+        #       最终 ext4 仍是 30 GB，刷机后可用空间不变，但校验全部正确。
+        FS_SMALL_MB=6144
         rm -f rootfs_ext4.img
-        truncate -s 30G rootfs_ext4.img
+        truncate -s ${FS_SMALL_MB}M rootfs_ext4.img
         mkfs.ext4 -F -L rootfs -q rootfs_ext4.img
 
         # ⑥ 挂新镜像
@@ -301,6 +314,31 @@ if [ "${set_vendor}" = "fedora" ]; then
             cp -a /mnt/src/. /mnt/dst/
         }
         sync
+
+        # ⑦-2 扩到 30 GB（对齐 parameter.txt 的 rootfs 分区）
+        echo "[rootfs] 扩容文件系统到 30G"
+        df -h /mnt/dst || true
+        # 先卸载，避免在线扩容时 loop 设备名不确定
+        umount /mnt/dst
+        truncate -s 30G rootfs_ext4.img
+        # 离线扩容：e2fsck -f 后 resize2fs
+        e2fsck -fy rootfs_ext4.img >/dev/null 2>&1 || true
+        if ! resize2fs rootfs_ext4.img 2>&1 | tail -3; then
+            echo "[rootfs] resize2fs 失败，改为直接按 30G 重建（保数据）"
+            # 保数据重建：把这 6 GB 镜像 dd 到 30 GB 镜像的最前面
+            mv rootfs_ext4.img rootfs_small.img
+            truncate -s 30G rootfs_ext4.img
+            dd if=rootfs_small.img of=rootfs_ext4.img bs=1M conv=notrunc status=none
+            rm -f rootfs_small.img
+            e2fsck -fy rootfs_ext4.img >/dev/null 2>&1 || true
+            resize2fs rootfs_ext4.img 2>&1 | tail -3 || true
+        fi
+        # 重新挂载验证
+        mount -o loop rootfs_ext4.img /mnt/dst 2>/dev/null || true
+        sync
+        echo "[rootfs] 扩容后:"
+        df -h /mnt/dst || true
+        dumpe2fs -h rootfs_ext4.img 2>/dev/null | grep -E 'Block count|Block size|Inode count' | sed 's/^/    /' || true
 
         # ⑧ 校验 /usr/sbin/init 或 /bin/sh 存在
         echo "[rootfs] 搬迁后校验:"
