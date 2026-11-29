@@ -9406,24 +9406,19 @@
 	};
 
 	sound {
-		compatible = "simple-audio-card";
+		compatible = "rockchip,multicodecs-card";
 		pinctrl-names = "default";
 		pinctrl-0 = <0x1c3>;
-		simple-audio-card,name = "rockchip-es8388";
-		simple-audio-card,format = "i2s";
-		simple-audio-card,mclk-fs = <0x100>;
-		simple-audio-card,hp-det-gpios = <0x120 0x12 0x01>;
-		simple-audio-card,widgets = "Headphone\0Headphones\0Microphone\0Microphone Jack";
-		simple-audio-card,routing = "Headphones\0LOUT1\0Headphones\0ROUT1\0LINPUT1\0Microphone Jack\0Microphone Jack\0Mic Bias";
-
-		simple-audio-card,cpu {
-			sound-dai = <0x1c4>;
-		};
-
-		simple-audio-card,codec {
-			sound-dai = <0x1c5>;
-			system-clock-frequency = <0xbb8000>;
-		};
+		rockchip,card-name = "rockchip-es8388";
+		rockchip,format = "i2s";
+		rockchip,mclk-fs = <0x100>;
+		rockchip,audio-routing = "Headphone\0LOUT1\0Headphone\0ROUT1\0Speaker\0LOUT2\0Speaker\0ROUT2";
+		hp-det-gpio = <0x120 0x12 0x00>;
+		hp-volume = <0x14>;
+		spk-con-gpio = <0x120 0x03 0x01>;
+		spk-volume = <0x03>;
+		rockchip,cpu = <0x1c4>;
+		rockchip,codec = <0x1c5>;
 	};
 
 	regulator-vcc12v-dcin {
