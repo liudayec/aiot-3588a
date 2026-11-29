@@ -22,9 +22,23 @@ ROOT_PARTUUID="614e0000-0000-4b53-8000-1d28000054a9"
 export DEBIAN_FRONTEND=noninteractive
 export TZ=Asia/Shanghai
 
-apt-get update
-apt-get install -qq -y ca-certificates
-apt-get install -qq -y --no-install-recommends \
+# apt 重试（GitHub runner 到 archive.ubuntu.com 偶尔超时，实测踩过两次）
+apt_retry() {
+    _n=0
+    while [ $_n -lt 5 ]; do
+        if "$@"; then return 0; fi
+        _n=$((_n+1))
+        echo "[apt] 第 $_n 次失败，10 秒后重试: $*"
+        sleep 10
+    done
+    return 1
+}
+
+apt_retry apt-get update || true
+apt_retry apt-get install -qq -y ca-certificates || {
+    echo "[apt] 警告: ca-certificates 安装失败，尝试继续（可能影响后续 https 下载）"
+}
+apt_retry apt-get install -qq -y --no-install-recommends \
   acl aptly aria2 axel bc binfmt-support binutils-aarch64-linux-gnu bison \
   bsdextrautils btrfs-progs build-essential busybox ca-certificates ccache \
   clang coreutils cpio crossbuild-essential-arm64 cryptsetup curl \
