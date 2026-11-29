@@ -10,3 +10,9 @@
 # DTS/DTB/脚本改动前的备份
 *.before_*
 
+
+# 临时脚本输出
+r*.json
+jobs*.json
+jb*.json
+
