@@ -277,8 +277,17 @@ if [ "${set_vendor}" = "fedora" ]; then
         ls -la /mnt/src/usr/sbin/init /mnt/src/sbin /mnt/src/bin 2>/dev/null || true
 
         # ⑤ 新建 ext4 镜像（30G，和 parameter.txt 的 rootfs 分区一致）
+        #
+        # 2026-11-29 改：用 truncate 建稀疏文件，不用 dd 写零。
+        #   dd if=/dev/zero count=30720 会把文件写成实心的 30 GB，
+        #   导致最终固件 rootfs.img 有 30 GB（实测 30,720 MB）。
+        #   刷机时 RKDevTool 按 parameter.txt 分区表写入，镜像本身不需要
+        #   和分区等大；ext4 文件系统大小由 mkfs 决定，稀疏文件也一样。
+        #   truncate 只改 inode 长度，rsync 只填实际数据（约 4 GB），
+        #   固件大小从 30 GB 降到约 4-5 GB，生成时间也快很多。
+        #   分区大小和文件系统大小都不变，刷机后可用空间仍是 30 GB。
         rm -f rootfs_ext4.img
-        dd if=/dev/zero of=rootfs_ext4.img bs=1M count=30720 status=none
+        truncate -s 30G rootfs_ext4.img
         mkfs.ext4 -F -L rootfs -q rootfs_ext4.img
 
         # ⑥ 挂新镜像
