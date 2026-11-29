@@ -2949,7 +2949,7 @@
 			snps,dis_rxdet_inp3_quirk;
 			snps,parkmode-disable-hs-quirk;
 			snps,parkmode-disable-ss-quirk;
-			status = "disabled";
+			status = "okay";
 		};
 	};
 
@@ -5637,7 +5637,7 @@
 		resets = <0x02 0x210 0x02 0x21f>;
 		reset-names = "pcie\0periph";
 		rockchip,pipe-grf = <0x6f>;
-		status = "okay";
+		status = "disabled";
 
 		legacy-interrupt-controller {
 			interrupt-controller;
@@ -9059,7 +9059,7 @@
 		resets = <0x02 0x20d 0x02 0x21c>;
 		reset-names = "pcie\0periph";
 		rockchip,pipe-grf = <0x6f>;
-		status = "okay";
+		status = "disabled";
 		reset-gpios = <0x1ac 0x0f 0x00>;
 		vpcie3v3-supply = <0x1ad>;
 
