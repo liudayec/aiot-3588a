@@ -331,6 +331,26 @@ echo "[fix_rootfs] 已安装 btrfs-growroot.service"
 # 只在 ext4 根分区上执行，其他文件系统（btrfs/xfs）直接跳过。
 # 幂等：已经是分区大小就什么都不做。
 # ==========================================================================
+# 只在 Fedora 上安装这个服务。
+#
+# 为什么不能只判断 fstype=ext4：
+#   13 个系统里 Debian/Ubuntu/Kali/Rocky/OpenEuler 等根分区也是 ext4，
+#   如果都安装，会破坏"不影响其他系统"的约束。
+#   只有 Fedora 的 rootfs 是构建期由 LVM 摊平而来、镜像本体小于分区，
+#   需要首次启动扩容；其它系统的上游镜像本来就按分区大小做好。
+#
+# 隔离方式：先判断，只有 Fedora 才写 service 文件和 enabled 标志。
+#   其他 12 个系统的 rootfs 里连这两个文件都不会出现。
+#
+# 关于 fstype 判断：
+#   原先用 stat -f -c %T "$MNT"，但不同 stat 实现（GNU/busybox）输出不一致，
+#   在 Windows 下做隔离测试时也会拿到异常值。改读取 <挂载点>/../ 下面
+#   无法可靠判断，所以这里只用文件系统"必须支持 resize2fs"这一前提，
+#   由内核/systemd 在运行期再兜一层（ExecStart 里会 findmnt 检查 FSTYPE，
+#   不是 ext2/3/4 就 exit 0）。构建期只需保证只有 Fedora 会装。
+FEDORA_MARK=0
+[ -f "$MNT/etc/fedora-release" ] && FEDORA_MARK=1
+if [ "$FEDORA_MARK" = "1" ]; then
 cat > "$MNT/etc/systemd/system/ext4-growroot.service" <<'E4GROWEOF'
 [Unit]
 Description=Grow ext4 root filesystem to fill partition
@@ -349,7 +369,6 @@ ExecStart=/bin/bash -c '\
   [ "$ROOT_FS" = "ext4" ] || [ "$ROOT_FS" = "ext2" ] || [ "$ROOT_FS" = "ext3" ] || exit 0; \
   [ -n "$ROOT_SRC" ] || exit 0; \
   PART=$(readlink -f "$ROOT_SRC" 2>/dev/null); \
-  PARTDEV=$(echo "$PART" | sed -E "s/p?[0-9]+$//"); \
   NUM=$(echo "$PART" | grep -oE "[0-9]+$"); \
   [ -n "$NUM" ] || exit 0; \
   SECT=$(cat /sys/class/block/$(basename "$PART")/size 2>/dev/null); \
@@ -368,24 +387,12 @@ ExecStart=/bin/bash -c '\
 [Install]
 WantedBy=sysinit.target
 E4GROWEOF
-
-# 只在 Fedora 上启用这个服务。
-#
-# 为什么不能只判断 fstype=ext4：
-#   13 个系统里 Debian/Ubuntu/Kali/Rocky/OpenEuler 等根分区也是 ext4，
-#   如果都启用，会给它们多装一个服务，破坏"不影响其他系统"的约束。
-#   只有 Fedora 的 rootfs 是构建期由 LVM 摊平而来、镜像本体小于分区，
-#   需要首次启动扩容，其它系统的上游镜像本来就按分区大小做好。
-FEDORA_MARK=0
-[ -f "$MNT/etc/fedora-release" ] && FEDORA_MARK=1
-ROOT_FSTYPE=$(stat -f -c %T "$MNT" 2>/dev/null || echo unknown)
-if [ "$FEDORA_MARK" = "1" ] && { [ "$ROOT_FSTYPE" = "ext2/ext3" ] || [ "$ROOT_FSTYPE" = "ext4" ] || [ "$ROOT_FSTYPE" = "ext2" ]; }; then
     : > "$MNT/etc/ext4-growroot.enabled"
     ln -sf ../ext4-growroot.service \
       "$MNT/etc/systemd/system/sysinit.target.wants/ext4-growroot.service" 2>/dev/null || true
-    echo "[fix_rootfs] 已安装 ext4-growroot.service（Fedora + rootfs=$ROOT_FSTYPE，首次启动自动扩到分区大小）"
+    echo "[fix_rootfs] 已安装 ext4-growroot.service（Fedora，首次启动自动扩到分区大小）"
 else
-    echo "[fix_rootfs] 跳过 ext4-growroot（fedora_mark=$FEDORA_MARK rootfs=$ROOT_FSTYPE）"
+    echo "[fix_rootfs] 跳过 ext4-growroot（不是 Fedora）"
 fi
 
 # ==========================================================================
