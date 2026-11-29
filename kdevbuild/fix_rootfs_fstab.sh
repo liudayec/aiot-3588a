@@ -1310,6 +1310,125 @@ ln -sf ../trim-vol-heal.service \
   "$MNT/etc/systemd/system/multi-user.target.wants/trim-vol-heal.service" 2>/dev/null || true
 echo "[fix_rootfs] 已装 trim-vol-heal（预建 /volN + 兜底挂载）"
 
+# ==========================================================================
+# ㉑-2 音频路由守护（对齐 Android AudioPolicyManager 的输出优先级）
+#
+# 背景：
+#   ES8388 和 HDMI OUT 是两个独立声卡，ALSA 不会自动切换。
+#   Android 的 AudioPolicyManager 有优先级策略：
+#     插耳机        -> 声音走耳机，HDMI 静音
+#     拔耳机+有 HDMI -> 声音走 HDMI
+#     拔耳机+无 HDMI -> 声音走扬声器
+#   本脚本在 Linux 上复刻这套行为。
+#
+# 为什么需要顺手设音量：
+#   rockchip,multicodecs-card 驱动 probe 后，ES8388 的 PCM Volume
+#   默认可能是 0，用户刷完机不手动调就没声音。这里开机设成 192。
+#
+# 只在 systemd 系统上装（OpenWrt 分支在下面，不冲突）。
+# ==========================================================================
+cat > "$MNT/usr/local/sbin/audio-route.sh" <<'AUDIOROUTEEOF'
+#!/bin/sh
+# 耳机/HDMI/扬声器 输出自动切换（对齐 Android AudioPolicyManager）
+set +e
+
+CARD_ES8388=0
+last_state=""
+
+# 是否插了耳机
+hp_plugged() {
+    if command -v amixer >/dev/null 2>&1; then
+        for nid in 37 36 41; do
+            v=$(amixer -c $CARD_ES8388 cget numid=$nid 2>/dev/null \
+                | grep -o 'values=[0-9]*' | head -1 | cut -d= -f2)
+            [ -n "$v" ] && { [ "$v" != "0" ] && echo 1 || echo 0; return; }
+        done
+    fi
+    grep -qi 'headset\|headphone' /sys/class/input/*/name 2>/dev/null \
+        && echo 1 || echo 0
+}
+
+# HDMI 有没有接显示器
+hdmi_connected() {
+    for f in /sys/class/drm/card*-HDMI-A-*/status; do
+        [ -f "$f" ] || continue
+        [ "$(cat "$f" 2>/dev/null)" = "connected" ] && { echo 1; return; }
+    done
+    echo 0
+}
+
+# ES8388 输出开关
+es8388_out() {
+    command -v amixer >/dev/null 2>&1 || return 0
+    for nid in 41 55 56; do
+        amixer -c $CARD_ES8388 cset numid=$nid "$1" >/dev/null 2>&1
+    done
+}
+
+# 开机先拉满音量
+if command -v amixer >/dev/null 2>&1; then
+    amixer -c $CARD_ES8388 cset numid=31 192,192 >/dev/null 2>&1
+    amixer -c $CARD_ES8388 cset numid=34 '100%'    >/dev/null 2>&1
+    amixer -c $CARD_ES8388 cset numid=35 '100%'    >/dev/null 2>&1
+    echo "[audio-route] PCM 音量已设为 192"
+fi
+
+sleep 3
+
+while true; do
+    hp=$(hp_plugged)
+    hdmi=$(hdmi_connected)
+
+    if [ "$hp" = "1" ]; then
+        want="headphone"
+    elif [ "$hdmi" = "1" ]; then
+        want="hdmi"
+    else
+        want="speaker"
+    fi
+
+    if [ "$want" != "$last_state" ]; then
+        case "$want" in
+            headphone)
+                es8388_out on
+                echo "[audio-route] 插耳机 -> ES8388 输出"
+                ;;
+            hdmi)
+                es8388_out off
+                echo "[audio-route] 拔耳机 + HDMI 已接 -> 走 HDMI"
+                ;;
+            speaker)
+                es8388_out on
+                echo "[audio-route] 拔耳机 + 无 HDMI -> 走扬声器"
+                ;;
+        esac
+        last_state="$want"
+    fi
+
+    sleep 2
+done
+AUDIOROUTEEOF
+chmod 755 "$MNT/usr/local/sbin/audio-route.sh" 2>/dev/null || true
+
+cat > "$MNT/etc/systemd/system/trim-audio-route.service" <<'AUDIOSVCEOF'
+[Unit]
+Description=Audio output auto-switch (headphone > HDMI > speaker) + default volume
+After=sound.target
+Wants=sound.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/audio-route.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+AUDIOSVCEOF
+ln -sf ../trim-audio-route.service \
+  "$MNT/etc/systemd/system/multi-user.target.wants/trim-audio-route.service" 2>/dev/null || true
+echo "[fix_rootfs] 已装 trim-audio-route（耳机/HDMI/扬声器 自动切换 + 默认音量 192）"
+
 
 
 # ==========================================================================
