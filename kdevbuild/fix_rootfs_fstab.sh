@@ -315,6 +315,80 @@ ln -sf ../btrfs-growroot.service \
 echo "[fix_rootfs] 已安装 btrfs-growroot.service"
 
 # ==========================================================================
+# ⑥-2 ext4-growroot.service —— ext4 根分区自动扩容
+#
+# 背景（2026-11-29）：
+#   Fedora 的 rootfs 由 LVM 摊平而来，构建时只能建一个固定大小的 ext4。
+#   如果建 30 GB：inode 表分散在 30 GB 各 block group，落在零区的
+#     inode 表校验失败 -> "iget: checksum invalid" -> No working init found。
+#   如果建 6 GB：没有上面那个问题，但刷机后只剩 6 GB 可用空间。
+#
+# 方案：
+#   构建时建小 ext4（6 GB，inode 表全在有效区，校验正确），
+#   首次启动时由本服务 resize2fs 扩到分区实际大小。
+#   resize2fs 会正确初始化新增 block group 的 inode 表。
+#
+# 只在 ext4 根分区上执行，其他文件系统（btrfs/xfs）直接跳过。
+# 幂等：已经是分区大小就什么都不做。
+# ==========================================================================
+cat > "$MNT/etc/systemd/system/ext4-growroot.service" <<'E4GROWEOF'
+[Unit]
+Description=Grow ext4 root filesystem to fill partition
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target
+ConditionPathExists=/etc/ext4-growroot.enabled
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash -c '\
+  set +e; \
+  ROOT_SRC=$(findmnt -no SOURCE / 2>/dev/null); \
+  ROOT_FS=$(findmnt -no FSTYPE / 2>/dev/null); \
+  [ "$ROOT_FS" = "ext4" ] || [ "$ROOT_FS" = "ext2" ] || [ "$ROOT_FS" = "ext3" ] || exit 0; \
+  [ -n "$ROOT_SRC" ] || exit 0; \
+  PART=$(readlink -f "$ROOT_SRC" 2>/dev/null); \
+  PARTDEV=$(echo "$PART" | sed -E "s/p?[0-9]+$//"); \
+  NUM=$(echo "$PART" | grep -oE "[0-9]+$"); \
+  [ -n "$NUM" ] || exit 0; \
+  SECT=$(cat /sys/class/block/$(basename "$PART")/size 2>/dev/null); \
+  [ -n "$SECT" ] || exit 0; \
+  WANT=$((SECT * 512)); \
+  HAVE=$(dumpe2fs -h "$ROOT_SRC" 2>/dev/null | awk -F: "/Block count/{gsub(/ /,\"\",\$2);print \$2}"); \
+  BLSZ=$(dumpe2fs -h "$ROOT_SRC" 2>/dev/null | awk -F: "/Block size/{gsub(/ /,\"\",\$2);print \$2}"); \
+  [ -n "$HAVE" ] && [ -n "$BLSZ" ] || exit 0; \
+  CUR=$((HAVE * BLSZ)); \
+  if [ "$CUR" -ge $((WANT - 1048576)) ]; then echo "[ext4-growroot] already $((CUR/1024/1024)) MB, skip"; exit 0; fi; \
+  echo "[ext4-growroot] growing $ROOT_SRC from $((CUR/1024/1024)) MB to $((WANT/1024/1024)) MB"; \
+  resize2fs "$ROOT_SRC" || true; \
+  rm -f /etc/ext4-growroot.enabled; \
+  exit 0'
+
+[Install]
+WantedBy=sysinit.target
+E4GROWEOF
+
+# 只在 Fedora 上启用这个服务。
+#
+# 为什么不能只判断 fstype=ext4：
+#   13 个系统里 Debian/Ubuntu/Kali/Rocky/OpenEuler 等根分区也是 ext4，
+#   如果都启用，会给它们多装一个服务，破坏"不影响其他系统"的约束。
+#   只有 Fedora 的 rootfs 是构建期由 LVM 摊平而来、镜像本体小于分区，
+#   需要首次启动扩容，其它系统的上游镜像本来就按分区大小做好。
+FEDORA_MARK=0
+[ -f "$MNT/etc/fedora-release" ] && FEDORA_MARK=1
+ROOT_FSTYPE=$(stat -f -c %T "$MNT" 2>/dev/null || echo unknown)
+if [ "$FEDORA_MARK" = "1" ] && { [ "$ROOT_FSTYPE" = "ext2/ext3" ] || [ "$ROOT_FSTYPE" = "ext4" ] || [ "$ROOT_FSTYPE" = "ext2" ]; }; then
+    : > "$MNT/etc/ext4-growroot.enabled"
+    ln -sf ../ext4-growroot.service \
+      "$MNT/etc/systemd/system/sysinit.target.wants/ext4-growroot.service" 2>/dev/null || true
+    echo "[fix_rootfs] 已安装 ext4-growroot.service（Fedora + rootfs=$ROOT_FSTYPE，首次启动自动扩到分区大小）"
+else
+    echo "[fix_rootfs] 跳过 ext4-growroot（fedora_mark=$FEDORA_MARK rootfs=$ROOT_FSTYPE）"
+fi
+
+# ==========================================================================
 #    时序：After=trim_main（在 fnOS 启动之后再执行，否则 /vol1 会被它清掉）
 # ==========================================================================
 mkdir -p "$MNT/etc/systemd/system/multi-user.target.wants" 2>/dev/null || true

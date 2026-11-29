@@ -291,13 +291,12 @@ if [ "${set_vendor}" = "fedora" ]; then
         #       -> 只是不在构建机上写零，rar 压出来还是 30 GB 的镜像，
         #          解压后仍是实心 30 GB，问题一样存在。
         #
-        #   v3（当前）分两步：
-        #      ① mkfs.ext4 建一个小尺寸 ext4（6 GB，比实际数据 4 GB 有余量），
-        #         inode 表集中在 6 GB 内，全部有真实数据/正确的零，校验通过。
-        #      ② resize2fs 把这 6 GB 文件系统在线扩到 30 GB，
-        #         resize2fs 会正确初始化新增 block group 的 inode 表，
-        #         不会留下"零区 inode 表"这种坏块。
-        #       最终 ext4 仍是 30 GB，刷机后可用空间不变，但校验全部正确。
+        #   v3（当前）
+        #      mkfs.ext4 只建 6 GB，inode 表全部落在有效区，校验正确。
+        #      镜像就保持 6 GB 打包，不扩容。
+        #      首次启动由 ext4-growroot.service 执行 resize2fs 扩到分区大小，
+        #      resize2fs 会正确初始化新增 block group 的 inode 表。
+        #      好处：rar 更小、解压更快、刷机更快，最终可用空间一样是 30 GB。
         FS_SMALL_MB=6144
         rm -f rootfs_ext4.img
         truncate -s ${FS_SMALL_MB}M rootfs_ext4.img
@@ -315,28 +314,16 @@ if [ "${set_vendor}" = "fedora" ]; then
         }
         sync
 
-        # ⑦-2 扩到 30 GB（对齐 parameter.txt 的 rootfs 分区）
-        echo "[rootfs] 扩容文件系统到 30G"
-        df -h /mnt/dst || true
-        # 先卸载，避免在线扩容时 loop 设备名不确定
-        umount /mnt/dst
-        truncate -s 30G rootfs_ext4.img
-        # 离线扩容：e2fsck -f 后 resize2fs
-        e2fsck -fy rootfs_ext4.img >/dev/null 2>&1 || true
-        if ! resize2fs rootfs_ext4.img 2>&1 | tail -3; then
-            echo "[rootfs] resize2fs 失败，改为直接按 30G 重建（保数据）"
-            # 保数据重建：把这 6 GB 镜像 dd 到 30 GB 镜像的最前面
-            mv rootfs_ext4.img rootfs_small.img
-            truncate -s 30G rootfs_ext4.img
-            dd if=rootfs_small.img of=rootfs_ext4.img bs=1M conv=notrunc status=none
-            rm -f rootfs_small.img
-            e2fsck -fy rootfs_ext4.img >/dev/null 2>&1 || true
-            resize2fs rootfs_ext4.img 2>&1 | tail -3 || true
-        fi
-        # 重新挂载验证
-        mount -o loop rootfs_ext4.img /mnt/dst 2>/dev/null || true
-        sync
-        echo "[rootfs] 扩容后:"
+        # ⑦-2 保持 6 GB，不扩容
+        #
+        # 早期做法是构建期就扩到 30 GB（对齐 parameter.txt 分区），
+        # 但 resize2fs 在构建容器里会把 6 GB 扩成 30 GB 的镜像，
+        # rar 压出来 500+ MB、解压 30 GB，刷机慢，也没必要。
+        #
+        # 改成：镜像保持 6 GB，首次启动由 ext4-growroot.service 自动
+        # resize2fs 到分区实际大小（见 fix_rootfs_fstab.sh ⑥-2）。
+        # 好处：rar 更小、解压更快、刷机更快，最终可用空间一样是 30 GB。
+        echo "[rootfs] 保持 6G 镜像，首次启动由 ext4-growroot 扩到分区大小"
         df -h /mnt/dst || true
         dumpe2fs -h rootfs_ext4.img 2>/dev/null | grep -E 'Block count|Block size|Inode count' | sed 's/^/    /' || true
 
