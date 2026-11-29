@@ -9020,6 +9020,9 @@
 		reset-names = "rst_a\0rst_p\0rst_ref\0rst_biu";
 		pinctrl-0 = <0x1a8 0x603>;
 		pinctrl-names = "default";
+		#sound-dai-cells = <0x01>;
+		hdmirx-det-gpios = <0x101 0x1d 0x01>;
+		hpd-trigger-level = <0x01>;
 		status = "okay";
 	};
 
