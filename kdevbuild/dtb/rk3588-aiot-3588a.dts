@@ -8770,7 +8770,7 @@
 		rockchip,hdmi-path;
 		rockchip,playback-only;
 		#sound-dai-cells = <0x00>;
-		status = "disabled";
+		status = "okay";
 		phandle = <0x1bd>;
 	};
 
@@ -9313,7 +9313,7 @@
 	};
 
 	hdmi1-sound {
-		status = "disabled";
+		status = "okay";
 		compatible = "rockchip,hdmi";
 		rockchip,mclk-fs = <0x80>;
 		rockchip,card-name = "rockchip-hdmi1";
