@@ -5677,7 +5677,7 @@
 		resets = <0x02 0x211 0x02 0x220>;
 		reset-names = "pcie\0periph";
 		rockchip,pipe-grf = <0x6f>;
-		status = "okay";
+		status = "disabled";
 		reset-gpios = <0x101 0x0c 0x00>;
 
 		legacy-interrupt-controller {
@@ -5775,7 +5775,7 @@
 		phys = <0x100 0x01>;
 		phy-names = "sata-phy";
 		ports-implemented = <0x01>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	sata@fe230000 {
