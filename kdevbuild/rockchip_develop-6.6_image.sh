@@ -462,10 +462,34 @@ mount boot.img /mnt
 mkdir -p /mnt/dtb
 cp -a ${DTB_NAME} /mnt/dtb/
 
-# 用固件仓库里预置的修复版 DTB 覆盖（含 WiFi/蓝牙/4G 引脚修复）
+# 用固件仓库里预置的修复版 DTB 覆盖（含 WiFi/蓝牙/4G 引脚修复 + HDMI IN）
 # 原因：内核编译的 Upload to Release 会用编译产物覆盖 release 里的 DTB，
 #      导致每次编译后 DTB 又变回未修复的原版。
-LOCAL_DTB="$(cd "$(dirname "$0")" && pwd)/dtb/${DTB_NAME}"
+#
+# 2026-11-29 增加：如果仓库里有 .dts 且比 .dtb 新（或 .dtb 不存在），
+#   在构建容器里用 dtc 现场编译。
+#   这样改 DTS 就不用在本机装 dtc 重新打包 DTB。
+LOCAL_DTB_DIR="$(cd "$(dirname "$0")" && pwd)/dtb"
+LOCAL_DTB="${LOCAL_DTB_DIR}/${DTB_NAME}"
+LOCAL_DTS="${LOCAL_DTB_DIR}/${DTB_NAME%.dtb}.dts"
+
+if [ -f "$LOCAL_DTS" ]; then
+    if [ ! -f "$LOCAL_DTB" ] || [ "$LOCAL_DTS" -nt "$LOCAL_DTB" ]; then
+        echo "[dtb] 发现 .dts 比 .dtb 新，用 dtc 现场编译"
+        if command -v dtc >/dev/null 2>&1; then
+            if dtc -I dts -O dtb -o "${LOCAL_DTB}.new" "$LOCAL_DTS" 2>&1; then
+                mv -f "${LOCAL_DTB}.new" "$LOCAL_DTB"
+                echo "[dtb] dtc 编译成功: $(stat -c%s "$LOCAL_DTB") 字节"
+            else
+                echo "[dtb] 警告: dtc 编译失败，继续用现有 .dtb"
+                rm -f "${LOCAL_DTB}.new"
+            fi
+        else
+            echo "[dtb] 警告: 容器里没有 dtc，跳过编译"
+        fi
+    fi
+fi
+
 if [ -f "$LOCAL_DTB" ]; then
     cp -f "$LOCAL_DTB" /mnt/dtb/${DTB_NAME}
     echo "[dtb] 已用固件仓库的修复版 DTB 覆盖: $(stat -c%s /mnt/dtb/${DTB_NAME}) 字节"

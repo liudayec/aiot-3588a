@@ -8537,6 +8537,7 @@
 
 			hdmirx-5v-detection {
 				rockchip,pins = <0x01 0x1d 0x00 0x18e>;
+				phandle = <0x603>;
 			};
 		};
 
@@ -9014,9 +9015,9 @@
 		clock-names = "aclk\0audio\0cr_para\0pclk\0ref\0hclk_s_hdmirx\0hclk_vo1";
 		resets = <0x02 0x3d9 0x02 0x3da 0x02 0x3db 0x02 0x3b7>;
 		reset-names = "rst_a\0rst_p\0rst_ref\0rst_biu";
-		pinctrl-0 = <0x1a8>;
+		pinctrl-0 = <0x1a8 0x603>;
 		pinctrl-names = "default";
-		status = "disabled";
+		status = "okay";
 	};
 
 	pcie@fe150000 {

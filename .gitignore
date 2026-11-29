@@ -6,3 +6,7 @@
 *.bak
 *.orig
 
+
+# DTS/DTB/脚本改动前的备份
+*.before_*
+
