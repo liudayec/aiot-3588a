@@ -8539,7 +8539,7 @@
 		hdmirx {
 
 			hdmirx-5v-detection {
-				rockchip,pins = <0x01 0x1d 0x00 0x18e>;
+				rockchip,pins = <0x01 0x1d 0x00 0x194>;
 				phandle = <0x603>;
 			};
 		};
