@@ -350,6 +350,7 @@
 			power-domains = <0x06 0x26>;
 			rockchip,bit-shift = <0x00>;
 			rockchip,bit-set-to-disable;
+			phandle = <0x604>;
 		};
 
 		mclkout-i2s1@fd58c318 {
@@ -5909,7 +5910,7 @@
 		rockchip,trcm-sync-tx-only;
 		i2s-lrck-gpio = <0x101 0x15 0x00>;
 		pinctrl-names = "default";
-		pinctrl-0 = <0x11a 0x11b 0x11c 0x11d 0x11e>;
+		pinctrl-0 = <0x11a 0x11c 0x11d 0x11e>;
 		pinctrl-1 = <0x11f>;
 		pinctrl-2 = <0x11a 0x11c>;
 		#sound-dai-cells = <0x00>;
@@ -7209,11 +7210,14 @@
 		codec@11 {
 			compatible = "everest,es8388\0everest,es8323";
 			reg = <0x11>;
-			clocks = <0x02 0x39>;
+			clocks = <0x604>;
 			clock-names = "mclk";
 			#sound-dai-cells = <0x00>;
-			assigned-clocks = <0x02 0x39>;
+			assigned-clocks = <0x604>;
 			assigned-clock-rates = <0xbb8000>;
+			pinctrl-names = "default";
+			pinctrl-0 = <0x11b>;
+			status = "okay";
 			phandle = <0x1c5>;
 		};
 	};
@@ -9412,7 +9416,7 @@
 		rockchip,card-name = "rockchip-es8388";
 		rockchip,format = "i2s";
 		rockchip,mclk-fs = <0x100>;
-		rockchip,audio-routing = "Headphone\0LOUT1\0Headphone\0ROUT1\0Speaker\0LOUT2\0Speaker\0ROUT2";
+		rockchip,audio-routing = "Headphone\0LOUT1\0Headphone\0ROUT1\0Speaker\0LOUT2\0Speaker\0ROUT2\0Headphone\0Headphone Power\0Headphone\0Headphone Power\0Speaker\0Speaker Power\0Speaker\0Speaker Power";
 		hp-det-gpio = <0x120 0x12 0x00>;
 		hp-volume = <0x14>;
 		spk-con-gpio = <0x120 0x03 0x01>;
