@@ -351,6 +351,57 @@ echo "[fix_rootfs] 已安装 btrfs-growroot.service"
 FEDORA_MARK=0
 [ -f "$MNT/etc/fedora-release" ] && FEDORA_MARK=1
 if [ "$FEDORA_MARK" = "1" ]; then
+
+# 独立脚本，避免 systemd ExecStart 的 "\" 续行被当成字面字符
+# （2026-11-30 Fedora 43 实测：systemd 报 "Ignoring unknown escape sequences"，
+#   虽然 resize2fs 碰巧跑到了，但最后的 rm -f /etc/ext4-growroot.enabled 没执行，
+#   标志文件残留，下次开机还会再跑一遍。）
+cat > "$MNT/usr/local/sbin/ext4-growroot.sh" <<'E4GROWSHEOF'
+#!/bin/bash
+# ext4 根分区扩到分区实际大小（首次启动执行一次）
+set +e
+
+LOG() { echo "[ext4-growroot] $*"; }
+
+ROOT_SRC=$(findmnt -no SOURCE / 2>/dev/null)
+ROOT_FS=$(findmnt -no FSTYPE / 2>/dev/null)
+[ "$ROOT_FS" = "ext4" ] || [ "$ROOT_FS" = "ext2" ] || [ "$ROOT_FS" = "ext3" ] || {
+    LOG "root fs is $ROOT_FS, not ext2/3/4, skip"
+    rm -f /etc/ext4-growroot.enabled
+    exit 0
+}
+[ -n "$ROOT_SRC" ] || { LOG "cannot resolve root source, skip"; exit 0; }
+
+PART=$(readlink -f "$ROOT_SRC" 2>/dev/null)
+DEVNAME=$(basename "$PART")
+SECT=$(cat "/sys/class/block/$DEVNAME/size" 2>/dev/null)
+[ -n "$SECT" ] || { LOG "cannot read $DEVNAME size, skip"; exit 0; }
+WANT=$((SECT * 512))
+
+HAVE=$(dumpe2fs -h "$ROOT_SRC" 2>/dev/null | awk -F: '/Block count/{gsub(/ /,"",$2);print $2}')
+BLSZ=$(dumpe2fs -h "$ROOT_SRC" 2>/dev/null | awk -F: '/Block size/{gsub(/ /,"",$2);print $2}')
+[ -n "$HAVE" ] && [ -n "$BLSZ" ] || { LOG "cannot read ext4 geometry, skip"; exit 0; }
+CUR=$((HAVE * BLSZ))
+
+LOG "partition=$ROOT_SRC fs=$ROOT_FS current=$((CUR/1024/1024))MB want=$((WANT/1024/1024))MB"
+
+if [ "$CUR" -ge $((WANT - 1048576)) ]; then
+    LOG "already at partition size, skip"
+    rm -f /etc/ext4-growroot.enabled
+    exit 0
+fi
+
+LOG "resizing..."
+if resize2fs "$ROOT_SRC"; then
+    LOG "resize ok"
+    rm -f /etc/ext4-growroot.enabled
+else
+    LOG "resize failed (rc=$?), keep flag for next boot"
+fi
+exit 0
+E4GROWSHEOF
+chmod 755 "$MNT/usr/local/sbin/ext4-growroot.sh" 2>/dev/null || true
+
 cat > "$MNT/etc/systemd/system/ext4-growroot.service" <<'E4GROWEOF'
 [Unit]
 Description=Grow ext4 root filesystem to fill partition
@@ -362,32 +413,15 @@ ConditionPathExists=/etc/ext4-growroot.enabled
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/bash -c '\
-  set +e; \
-  ROOT_SRC=$(findmnt -no SOURCE / 2>/dev/null); \
-  ROOT_FS=$(findmnt -no FSTYPE / 2>/dev/null); \
-  [ "$ROOT_FS" = "ext4" ] || [ "$ROOT_FS" = "ext2" ] || [ "$ROOT_FS" = "ext3" ] || exit 0; \
-  [ -n "$ROOT_SRC" ] || exit 0; \
-  PART=$(readlink -f "$ROOT_SRC" 2>/dev/null); \
-  NUM=$(echo "$PART" | grep -oE "[0-9]+$"); \
-  [ -n "$NUM" ] || exit 0; \
-  SECT=$(cat /sys/class/block/$(basename "$PART")/size 2>/dev/null); \
-  [ -n "$SECT" ] || exit 0; \
-  WANT=$((SECT * 512)); \
-  HAVE=$(dumpe2fs -h "$ROOT_SRC" 2>/dev/null | awk -F: "/Block count/{gsub(/ /,\"\",\$2);print \$2}"); \
-  BLSZ=$(dumpe2fs -h "$ROOT_SRC" 2>/dev/null | awk -F: "/Block size/{gsub(/ /,\"\",\$2);print \$2}"); \
-  [ -n "$HAVE" ] && [ -n "$BLSZ" ] || exit 0; \
-  CUR=$((HAVE * BLSZ)); \
-  if [ "$CUR" -ge $((WANT - 1048576)) ]; then echo "[ext4-growroot] already $((CUR/1024/1024)) MB, skip"; exit 0; fi; \
-  echo "[ext4-growroot] growing $ROOT_SRC from $((CUR/1024/1024)) MB to $((WANT/1024/1024)) MB"; \
-  resize2fs "$ROOT_SRC" || true; \
-  rm -f /etc/ext4-growroot.enabled; \
-  exit 0'
+# 超时给足：6 GB -> 30 GB 的 resize2fs 在 eMMC 上约 20-60 秒
+TimeoutStartSec=600
+ExecStart=/usr/local/sbin/ext4-growroot.sh
 
 [Install]
 WantedBy=sysinit.target
 E4GROWEOF
     : > "$MNT/etc/ext4-growroot.enabled"
+    mkdir -p "$MNT/etc/systemd/system/sysinit.target.wants" 2>/dev/null || true
     ln -sf ../ext4-growroot.service \
       "$MNT/etc/systemd/system/sysinit.target.wants/ext4-growroot.service" 2>/dev/null || true
     echo "[fix_rootfs] 已安装 ext4-growroot.service（Fedora，首次启动自动扩到分区大小）"
@@ -1988,4 +2022,48 @@ fi
 
 
 echo "[fix_rootfs] 全部完成"
+
+# ==========================================================================
+# ㉖ Fedora preset 白名单 —— 保住构建期创建的软链
+#
+# 2026-11-30 Fedora 43 实测根因：
+#   构建期 ln -sf 到 multi-user.target.wants/ 全部成功，
+#   但首次启动时 systemd 执行 "Applying preset policy" +
+#   "Populated /etc with preset unit settings"，把软链全删了。
+#
+#   原因：Fedora 43 自带
+#     /usr/lib/systemd/system-preset/99-default-disable.preset
+#   内容等价于 "disable *"，所有不在其它 preset 白名单里的服务都会被禁用。
+#   我们的 trim-*.service 是构建期新加的，不在白名单里，所以被 disable。
+#
+#   手动 systemctl enable trim-4g-power 能成功，就是因为绕过了 preset 阶段。
+#
+# 修复：在 /etc/systemd/system-preset/ 放一个数字更小的 preset 文件
+#   （50- 比 99- 先处理，后处理的规则覆盖前面的），显式 enable 我们的服务。
+#   这样 preset-all 会保留这些软链。
+#
+# 只对 Fedora 生效（判断 /usr/lib/systemd/system-preset 目录存在）。
+# Debian/Ubuntu/CentOS/Rocky 等没有 99-default-disable.preset，
+# 不会执行 preset-all 清空 wants，所以不加这段。
+# ==========================================================================
+if [ -d "$MNT/usr/lib/systemd/system-preset" ] || [ -d "$MNT/lib/systemd/system-preset" ]; then
+    mkdir -p "$MNT/etc/systemd/system-preset" 2>/dev/null || true
+    cat > "$MNT/etc/systemd/system-preset/50-trim.preset" <<'TRIMPRESETEOF'
+# 保留 AIoT-3588A 固件预置的服务，避免 Fedora 的 99-default-disable.preset
+# 在首次启动 preset-all 阶段把它们 disable 掉。
+enable trim-4g-power.service
+enable trim-4g-ip.service
+enable trim-4g-apn.service
+enable trim-wifi-guard.service
+enable trim-nca9555-all.service
+enable trim-wan-failover.service
+enable trim-fix-p5-flag.service
+enable trim-vol-heal.service
+enable trim-audio-route.service
+enable ext4-growroot.service
+enable btrfs-growroot.service
+TRIMPRESETEOF
+    echo "[fix_rootfs] 已装 50-trim.preset（防止 Fedora preset-all 清掉预设服务）"
+fi
+
 exit 0
