@@ -2024,7 +2024,7 @@ fi
 echo "[fix_rootfs] 全部完成"
 
 # ==========================================================================
-# ㉖ Fedora preset 白名单 —— 保住构建期创建的软链
+# ㉖ preset 白名单 —— 保住构建期创建的软链（仅 Fedora）
 #
 # 2026-11-30 Fedora 43 实测根因：
 #   构建期 ln -sf 到 multi-user.target.wants/ 全部成功，
@@ -2040,13 +2040,27 @@ echo "[fix_rootfs] 全部完成"
 #
 # 修复：在 /etc/systemd/system-preset/ 放一个数字更小的 preset 文件
 #   （50- 比 99- 先处理，后处理的规则覆盖前面的），显式 enable 我们的服务。
-#   这样 preset-all 会保留这些软链。
 #
-# 只对 Fedora 生效（判断 /usr/lib/systemd/system-preset 目录存在）。
-# Debian/Ubuntu/CentOS/Rocky 等没有 99-default-disable.preset，
-# 不会执行 preset-all 清空 wants，所以不加这段。
+# ★ 安装条件：同时满足两条，确保只对 Fedora 生效
+#   ① /etc/fedora-release 存在（Fedora 独有）
+#   ② 99-default-disable.preset 存在（确认会 preset-all 清空）
+#
+#   为什么不只判断 ②：
+#     RHEL 系（CentOS/Rocky/OpenEuler/Anolis/OpenCloudOS）也从 Fedora 分支，
+#     某些版本可能带 99-default-disable.preset，但它们的 preset 默认策略
+#     和 Fedora 不同，加了白名单反而可能改变既有行为。
+#     判断 /etc/fedora-release 最精确。
+#
+#   为什么不只判断 ①：
+#     万一将来 Fedora 去掉 99-default-disable.preset，装了也是无害，
+#     但会多一个无用文件。两个条件同时判断最干净。
 # ==========================================================================
-if [ -d "$MNT/usr/lib/systemd/system-preset" ] || [ -d "$MNT/lib/systemd/system-preset" ]; then
+FEDORA_PRESET_MARK=0
+[ -f "$MNT/etc/fedora-release" ] && FEDORA_PRESET_MARK=1
+
+if [ "$FEDORA_PRESET_MARK" = "1" ] && \
+   { [ -f "$MNT/usr/lib/systemd/system-preset/99-default-disable.preset" ] || \
+     [ -f "$MNT/lib/systemd/system-preset/99-default-disable.preset" ]; }; then
     mkdir -p "$MNT/etc/systemd/system-preset" 2>/dev/null || true
     cat > "$MNT/etc/systemd/system-preset/50-trim.preset" <<'TRIMPRESETEOF'
 # 保留 AIoT-3588A 固件预置的服务，避免 Fedora 的 99-default-disable.preset
@@ -2063,7 +2077,9 @@ enable trim-audio-route.service
 enable ext4-growroot.service
 enable btrfs-growroot.service
 TRIMPRESETEOF
-    echo "[fix_rootfs] 已装 50-trim.preset（防止 Fedora preset-all 清掉预设服务）"
+    echo "[fix_rootfs] 已装 50-trim.preset（Fedora + 99-default-disable.preset）"
+else
+    echo "[fix_rootfs] 跳过 50-trim.preset（fedora=$FEDORA_PRESET_MARK）"
 fi
 
 exit 0
